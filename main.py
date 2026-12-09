@@ -7,6 +7,8 @@ from PySide6.QtCore import Qt
 from src.gui.main_window import MainWindow
 from src.gui.style_loader import load_stylesheet
 
+from src.gui.debug_console import setup_core_logging
+
 
 def load_roboto_font():
     base_dir = Path(__file__).resolve().parent
@@ -29,6 +31,8 @@ def load_roboto_font():
 
 
 def main():
+    setup_core_logging()
+
     app = QApplication(sys.argv)
 
     # === ВАРИАНТ 1: Официальный API Qt (тёмная схема) ===

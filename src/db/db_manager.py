@@ -6,13 +6,29 @@ from contextlib import contextmanager
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 DB_PATH = BASE_DIR / "data" / "sql" / "Blueprints.sqlite"
 
+# Активности (значения хранятся в БД строками)
+ACTIVITY_MANUFACTURING = "manufacturing"
+ACTIVITY_COPYING = "copying"
+ACTIVITY_INVENTION = "invention"
+ACTIVITY_REACTION = "reaction"
+
+VALID_BLUEPRINT_KINDS = ("bpo", "bpc", "reaction")
+VALID_PLAN_ACTIVITIES = (ACTIVITY_MANUFACTURING, ACTIVITY_REACTION)
+
 
 @contextmanager
 def get_connection():
+    """
+    Соединение с БД. После успешного выхода из блока — commit,
+    при исключении — откат (закрытие без commit откатывает).
+    Явные conn.commit() внутри кода остаются допустимыми (идемпотентны).
+    """
     conn = sqlite3.connect(str(DB_PATH))
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
     try:
         yield conn
+        conn.commit()
     finally:
         conn.close()
 
@@ -80,8 +96,23 @@ def is_ship(typeid: int) -> bool:
     return bool(cat and cat['category_id'] == 6)
 
 
+def find_manufacturable_products(search_text: str, limit: int = 20) -> List[Dict[str, Any]]:
+    """Ищет продукты, у которых есть manufacturing-чертёж, по части названия."""
+    search = f"%{search_text.lower()}%"
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT DISTINCT i.typeid, i.name_en, i.name_ru, bp.blueprint_typeid
+            FROM items i
+            JOIN blueprint_products bp ON bp.product_typeid = i.typeid AND bp.activity = 'manufacturing'
+            WHERE LOWER(COALESCE(i.name_en, '')) LIKE ?
+               OR LOWER(COALESCE(i.name_ru, '')) LIKE ?
+            LIMIT ?
+        """, (search, search, limit)).fetchall()
+        return [dict(r) for r in rows]
+
+
 # ==========================================
-# 2. Чертежи
+# 2. SDE-чертежи
 # ==========================================
 
 def find_bp_by_product(product_typeid: int) -> Optional[int]:
@@ -95,8 +126,11 @@ def find_bp_by_product(product_typeid: int) -> Optional[int]:
         return row['blueprint_typeid'] if row else None
 
 
-def get_blueprint_row(bp_typeid: int) -> Optional[Dict[str, Any]]:
-    """Возвращает данные manufacturing-активности чертежа."""
+def get_blueprint_row(bp_typeid: int, activity: str = ACTIVITY_MANUFACTURING) -> Optional[Dict[str, Any]]:
+    """
+    Возвращает данные SDE-чертежа для указанной активности.
+    По умолчанию manufacturing (обратная совместимость со старым кодом).
+    """
     with get_connection() as conn:
         row = conn.execute("""
             SELECT
@@ -108,16 +142,16 @@ def get_blueprint_row(bp_typeid: int) -> Optional[Dict[str, Any]]:
                 p.quantity AS product_quantity
             FROM blueprints b
             JOIN blueprint_activities a
-                ON a.blueprint_typeid = b.blueprint_typeid AND a.activity = 'manufacturing'
+                ON a.blueprint_typeid = b.blueprint_typeid AND a.activity = ?
             JOIN blueprint_products p
-                ON p.blueprint_typeid = b.blueprint_typeid AND p.activity = 'manufacturing'
+                ON p.blueprint_typeid = b.blueprint_typeid AND p.activity = ?
             WHERE b.blueprint_typeid = ?
             LIMIT 1
-        """, (bp_typeid,)).fetchone()
+        """, (activity, activity, bp_typeid)).fetchone()
         return dict(row) if row else None
 
 
-def get_materials_for_blueprint(bp_typeid: int, activity: str = "manufacturing") -> Dict[int, float]:
+def get_materials_for_blueprint(bp_typeid: int, activity: str = ACTIVITY_MANUFACTURING) -> Dict[int, float]:
     with get_connection() as conn:
         rows = conn.execute(
             "SELECT material_typeid, quantity FROM blueprint_materials "
@@ -163,7 +197,7 @@ def get_products_for_activity(bp_typeid: int, activity: str) -> List[Dict[str, A
 
 
 # ==========================================
-# 3. Инвент: поиск T1 → T2
+# 3. Инвент: поиск T1 → T2 (SDE)
 # ==========================================
 
 def get_invention_info_for_t2_product(t2_product_typeid: int) -> Optional[Dict[str, Any]]:
@@ -213,7 +247,53 @@ def get_invention_info_for_t2_product(t2_product_typeid: int) -> Optional[Dict[s
 
 
 # ==========================================
-# 4. Лимиты
+# 3.5 Реакции (SDE, activity='reaction')
+# ==========================================
+
+def get_reaction_products_for_materials(
+        material_typeids: List[int],
+) -> List[Dict[str, Any]]:
+    """
+    Обратный поиск реакция-рецептур: для каждого переданного материала
+    находит reaction-рецепты, которые его ПРОИЗВОДЯТ, и сырьё этих рецептов.
+
+    Возвращает список строк (по одной на каждую пару продукт-сырьё):
+        {material_typeid,           # сырьё рецепта
+         material_quantity_per_bp,  # расход сырья на чертёж
+         blueprint_typeid,          # reaction-чертёж
+         product_typeid,            # производимый материал (из входного списка)
+         product_quantity}          #产量 рецепта
+
+    Нужно tree_builder'у (шаг 4): материал без manufacturing-чертежа
+    может получаться реакцией — узел становится activity='reaction',
+    его дети — сырьё рецепта (закупаемое).
+    """
+    if not material_typeids:
+        return []
+    placeholders = ",".join("?" * len(material_typeids))
+    with get_connection() as conn:
+        rows = conn.execute(f"""
+            SELECT
+                m.material_typeid,
+                m.quantity             AS material_quantity_per_bp,
+                m.blueprint_typeid,
+                p.product_typeid,
+                p.quantity             AS product_quantity
+            FROM blueprint_products p
+            JOIN blueprint_activities a
+                ON a.blueprint_typeid = p.blueprint_typeid
+               AND a.activity = 'reaction'
+            JOIN blueprint_materials m
+                ON m.blueprint_typeid = p.blueprint_typeid
+               AND m.activity = 'reaction'
+            WHERE p.activity = 'reaction'
+              AND p.product_typeid IN ({placeholders})
+        """, material_typeids).fetchall()
+        return [dict(r) for r in rows]
+
+
+# ==========================================
+# 4. Лимиты (SDE)
 # ==========================================
 
 def validate_production_limit(bp_typeid: int, requested_runs: int) -> Tuple[bool, str]:
@@ -233,134 +313,590 @@ def validate_production_limit(bp_typeid: int, requested_runs: int) -> Tuple[bool
 
 
 # ==========================================
-# 5. Пользовательские BPC
+# 5. Пользовательские чертежи (таблица `blueprint`)
 # ==========================================
+
+def upsert_blueprint(
+        bp_typeid: int,
+        kind: str,
+        me: int = 0,
+        te: int = 0,
+        max_runs: int = 1,
+        source: Optional[str] = None,
+        base_cost: float = 0.0,
+        job_cost_per_run: float = 0.0,
+        quantity: int = 1,
+) -> None:
+    """Создаёт или обновляет запись пользовательского чертежа."""
+    if kind not in VALID_BLUEPRINT_KINDS:
+        raise ValueError(f"Недопустимый kind: {kind}. Ожидается одно из {VALID_BLUEPRINT_KINDS}")
+    if max_runs < 1:
+        raise ValueError(f"max_runs должен быть >= 1, получено {max_runs}")
+    if quantity < 1:
+        raise ValueError(f"quantity должен быть >= 1, получено {quantity}")
+
+    with get_connection() as conn:
+        conn.execute("""
+            INSERT INTO blueprint (bp_typeid, kind, me, te, max_runs, source,
+                                   base_cost, job_cost_per_run, quantity)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(bp_typeid, kind) DO UPDATE SET
+                me = excluded.me,
+                te = excluded.te,
+                max_runs = excluded.max_runs,
+                source = excluded.source,
+                base_cost = excluded.base_cost,
+                job_cost_per_run = excluded.job_cost_per_run,
+                quantity = excluded.quantity
+        """, (bp_typeid, kind, me, te, max_runs, source,
+              base_cost, job_cost_per_run, quantity))
+
+
+def get_blueprint_entry(bp_typeid: int, kind: str) -> Optional[Dict[str, Any]]:
+    """Возвращает пользовательскую запись чертежа или None."""
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM blueprint WHERE bp_typeid = ? AND kind = ?",
+            (bp_typeid, kind),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def find_identical_blueprint(
+        bp_typeid: int,
+        kind: str,
+        me: int,
+        te: int,
+        max_runs: int,
+        base_cost: float,
+) -> Optional[Dict[str, Any]]:
+    """
+    Ищет чертёж с точно такими же параметрами.
+    base_cost сравнивается с допуском 0.01.
+    """
+    with get_connection() as conn:
+        row = conn.execute("""
+            SELECT * FROM blueprint
+            WHERE bp_typeid = ?
+              AND kind = ?
+              AND me = ?
+              AND te = ?
+              AND max_runs = ?
+              AND ABS(base_cost - ?) < 0.01
+            LIMIT 1
+        """, (bp_typeid, kind, me, te, max_runs, base_cost)).fetchone()
+        return dict(row) if row else None
+
+
+def list_blueprints(kind: Optional[str] = None) -> List[Dict[str, Any]]:
+    with get_connection() as conn:
+        if kind is not None:
+            rows = conn.execute(
+                "SELECT * FROM blueprint WHERE kind = ? ORDER BY bp_typeid", (kind,)
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM blueprint ORDER BY bp_typeid").fetchall()
+        return [dict(r) for r in rows]
+
+
+def update_blueprint_fields(bp_typeid: int, kind: str, **fields: Any) -> bool:
+    """
+    Частично обновляет запись чертежа.
+    Разрешённые поля: me, te, max_runs, source, base_cost, job_cost_per_run, quantity.
+    Возвращает True, если запись существовала и была обновлена.
+    """
+    allowed = {"me", "te", "max_runs", "source", "base_cost", "job_cost_per_run", "quantity"}
+    updates = {k: v for k, v in fields.items() if k in allowed}
+    if not updates:
+        return False
+
+    set_clause = ", ".join(f"{k} = ?" for k in updates)
+    values = [*updates.values(), bp_typeid, kind]
+    with get_connection() as conn:
+        cur = conn.execute(
+            f"UPDATE blueprint SET {set_clause} WHERE bp_typeid = ? AND kind = ?",
+            values,
+        )
+        return cur.rowcount > 0
+
+
+def find_blueprint_references(bp_typeid: int, kind: str) -> Dict[str, List[int]]:
+    """
+    Находит ссылки на пользовательский чертёж:
+      - plans: id планов, где этот чертёж - blueprint плана;
+      - inventions: id планов, где чертёж участвует в инвенте (T1 или T2).
+    Используется delete_blueprint для проверки перед удалением.
+    """
+    result: Dict[str, List[int]] = {"plans": [], "inventions": []}
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT id FROM production_plan "
+            "WHERE blueprint_bp_typeid = ? AND blueprint_kind = ?",
+            (bp_typeid, kind),
+        ).fetchall()
+        result["plans"] = [r['id'] for r in rows]
+
+        rows = conn.execute(
+            "SELECT plan_id FROM plan_invention "
+            "WHERE t1_bp_typeid = ? OR t2_bp_typeid = ?",
+            (bp_typeid, bp_typeid),
+        ).fetchall()
+        result["inventions"] = [r['plan_id'] for r in rows]
+    return result
+
+
+def delete_blueprint(bp_typeid: int, kind: str, force: bool = False) -> bool:
+    """
+    Удаляет запись пользовательского чертежа.
+    Если чертёж используется в планах (production_plan / plan_invention),
+    удаление запрещено - бросается ValueError со списком планов.
+    force=True удаляет принудительно (используй осознанно).
+    """
+    if not force:
+        refs = find_blueprint_references(bp_typeid, kind)
+        if refs["plans"] or refs["inventions"]:
+            raise ValueError(
+                f"Чертёж {bp_typeid} ({kind}) используется и не может быть удалён. "
+                f"Планы: {refs['plans']}, инвент-планы: {refs['inventions']}. "
+                f"Сначала удали или переназначь эти планы (или используй force=True)."
+            )
+
+    with get_connection() as conn:
+        cur = conn.execute(
+            "DELETE FROM blueprint WHERE bp_typeid = ? AND kind = ?",
+            (bp_typeid, kind),
+        )
+        return cur.rowcount > 0
+
+
+def get_effective_blueprint(
+        bp_typeid: int,
+        kind: str,
+        activity: str = ACTIVITY_MANUFACTURING,
+) -> Optional[Dict[str, Any]]:
+    """
+    Собирает пользовательские параметры чертежа (ME/TE/runs/cost)
+    вместе с SDE-данными активности (time_seconds, has_me, продукт).
+    Используется core-слоем как единая точка получения данных чертежа.
+    """
+    with get_connection() as conn:
+        row = conn.execute("""
+            SELECT
+                ubp.bp_typeid,
+                ubp.kind,
+                ubp.me,
+                ubp.te,
+                ubp.max_runs,
+                ubp.source,
+                ubp.base_cost,
+                ubp.job_cost_per_run,
+                ubp.quantity,
+                b.max_production_limit,
+                a.time_seconds,
+                a.has_me,
+                p.product_typeid,
+                p.quantity AS product_quantity
+            FROM blueprint ubp
+            JOIN blueprints b ON b.blueprint_typeid = ubp.bp_typeid
+            LEFT JOIN blueprint_activities a
+                ON a.blueprint_typeid = ubp.bp_typeid AND a.activity = ?
+            LEFT JOIN blueprint_products p
+                ON p.blueprint_typeid = ubp.bp_typeid AND p.activity = ?
+            WHERE ubp.bp_typeid = ? AND ubp.kind = ?
+        """, (activity, activity, bp_typeid, kind)).fetchone()
+        return dict(row) if row else None
+
+
+# ==========================================
+# 6. Навыки инвента (таблица `invention_skills`)
+# ==========================================
+
+def get_invention_skill_bonus(t1_bp_typeid: int) -> float:
+    """Возвращает skill_bonus для T1 чертежа (0.0, если записи нет)."""
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT skill_bonus FROM invention_skills WHERE t1_bp_typeid = ?",
+            (t1_bp_typeid,),
+        ).fetchone()
+        return float(row['skill_bonus']) if row else 0.0
+
+
+def set_invention_skill_bonus(t1_bp_typeid: int, skill_bonus: float) -> None:
+    with get_connection() as conn:
+        conn.execute("""
+            INSERT INTO invention_skills (t1_bp_typeid, skill_bonus)
+            VALUES (?, ?)
+            ON CONFLICT(t1_bp_typeid) DO UPDATE SET skill_bonus = excluded.skill_bonus
+        """, (t1_bp_typeid, skill_bonus))
+
+
+def list_invention_skills() -> List[Dict[str, Any]]:
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM invention_skills ORDER BY t1_bp_typeid"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+# ==========================================
+# 7. Настройки приложения (таблица `app_settings`)
+# ==========================================
+
+def get_app_settings() -> Dict[str, Any]:
+    """Возвращает настройки (одна строка). Если строки нет — создаёт дефолтную."""
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM app_settings WHERE id = 1").fetchone()
+        if row:
+            return dict(row)
+        conn.execute("""
+            INSERT INTO app_settings (id, sales_tax_percent, broker_fee_percent)
+            VALUES (1, 2.5, 3.0)
+        """)
+        return {"id": 1, "sales_tax_percent": 2.5, "broker_fee_percent": 3.0}
+
+
+def update_app_settings(
+        sales_tax_percent: Optional[float] = None,
+        broker_fee_percent: Optional[float] = None,
+) -> None:
+    if sales_tax_percent is not None:
+        with get_connection() as conn:
+            conn.execute(
+                "UPDATE app_settings SET sales_tax_percent = ? WHERE id = 1",
+                (sales_tax_percent,),
+            )
+    if broker_fee_percent is not None:
+        with get_connection() as conn:
+            conn.execute(
+                "UPDATE app_settings SET broker_fee_percent = ? WHERE id = 1",
+                (broker_fee_percent,),
+            )
+
+
+# ==========================================
+# 8. План производства (production_plan)
+# ==========================================
+
+def create_production_plan(
+        label: str,
+        product_typeid: int,
+        blueprint_bp_typeid: int,
+        blueprint_kind: str,
+        activity: str,
+        total_product_qty: int,
+) -> int:
+    """Создаёт план, возвращает его id."""
+    if blueprint_kind not in VALID_BLUEPRINT_KINDS:
+        raise ValueError(f"Недопустимый blueprint_kind: {blueprint_kind}")
+    if activity not in VALID_PLAN_ACTIVITIES:
+        raise ValueError(f"Недопустимая активность плана: {activity}. Ожидается manufacturing или reaction")
+    if total_product_qty <= 0:
+        raise ValueError(f"total_product_qty должен быть > 0, получено {total_product_qty}")
+
+    with get_connection() as conn:
+        cur = conn.execute("""
+            INSERT INTO production_plan
+                (label, product_typeid, total_product_qty,
+                 blueprint_bp_typeid, blueprint_kind, activity)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (label, product_typeid, total_product_qty,
+              blueprint_bp_typeid, blueprint_kind, activity))
+        return cur.lastrowid
+
+
+def get_production_plan(plan_id: int) -> Optional[Dict[str, Any]]:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM production_plan WHERE id = ?", (plan_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def get_active_plan() -> Optional[Dict[str, Any]]:
+    """
+    LEGACY (единоличный активный план). Используется переходным слоем
+    GUI до Шага 8. Для пула используй get_pool_plans / set_plan_active.
+    """
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM production_plan WHERE is_active = 1 LIMIT 1"
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def list_plans() -> List[Dict[str, Any]]:
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM production_plan ORDER BY is_active DESC, created_at DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+# --- 8.1 Пул: is_active = «план включён в пул» (активных может быть много) ---
+
+def set_plan_active(plan_id: int, active: bool) -> None:
+    """
+    Включает/выключает план в пуле производства (шаг 6+).
+    Семантика: is_active = «план участвует в aggregate_active_plans».
+    Флагов может быть много; другие планы не затрагиваются.
+    """
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE production_plan SET is_active = ? WHERE id = ?",
+            (1 if active else 0, plan_id),
+        )
+
+
+def get_pool_plans() -> List[Dict[str, Any]]:
+    """Все планы, включённые в пул (is_active=1)."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM production_plan WHERE is_active = 1 "
+            "ORDER BY created_at DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+# --- LEGACY: единоличный активный план (переходный слой GUI до Шага 8) ---
+
+def set_active_plan(plan_id: int) -> None:
+    """
+    LEGACY: делает план единственным активным (снимает флаг со всех).
+    Используется переходным слоем bpc_management.set_active_scenario.
+    На Шаге 8 будет удалён; новый код используй set_plan_active.
+    """
+    with get_connection() as conn:
+        conn.execute("UPDATE production_plan SET is_active = 0")
+        conn.execute("UPDATE production_plan SET is_active = 1 WHERE id = ?", (plan_id,))
+
+
+def delete_production_plan(plan_id: int) -> bool:
+    """Удаляет план; plan_strategy и plan_invention удаляются каскадно."""
+    with get_connection() as conn:
+        cur = conn.execute("DELETE FROM production_plan WHERE id = ?", (plan_id,))
+        return cur.rowcount > 0
+
+
+# ==========================================
+# 9. Стратегия плана (plan_strategy)
+# ==========================================
+
+def set_plan_strategy(plan_id: int, typeid: int, produce_self: bool) -> None:
+    with get_connection() as conn:
+        conn.execute("""
+            INSERT INTO plan_strategy (plan_id, typeid, produce_self)
+            VALUES (?, ?, ?)
+            ON CONFLICT(plan_id, typeid) DO UPDATE SET produce_self = excluded.produce_self
+        """, (plan_id, typeid, 1 if produce_self else 0))
+
+
+def get_plan_strategy(plan_id: int) -> Dict[int, bool]:
+    """{typeid: produce_self} для плана."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT typeid, produce_self FROM plan_strategy WHERE plan_id = ?",
+            (plan_id,),
+        ).fetchall()
+    return {r['typeid']: bool(r['produce_self']) for r in rows}
+
+
+def clear_plan_strategy(plan_id: int) -> None:
+    with get_connection() as conn:
+        conn.execute("DELETE FROM plan_strategy WHERE plan_id = ?", (plan_id,))
+
+
+# ==========================================
+# 10. Параметры инвента (plan_invention)
+# ==========================================
+
+def save_plan_invention(plan_id: int, params: Dict[str, Any]) -> None:
+    """
+    Сохраняет/обновляет параметры инвента для плана.
+    params должен содержать ключи:
+      t1_bp_typeid, t1_bpc_runs, t1_invention_job_cost_per_run,
+      t2_manufacturing_job_cost_per_run, datacore_a_typeid, datacore_a_qty,
+      datacore_b_typeid, datacore_b_qty, decryptor_typeid (Optional),
+      t2_bp_typeid, t2_product_typeid
+    """
+    required = {
+        "t1_bp_typeid", "t1_bpc_runs", "t1_invention_job_cost_per_run",
+        "t2_manufacturing_job_cost_per_run", "datacore_a_typeid", "datacore_a_qty",
+        "datacore_b_typeid", "datacore_b_qty", "t2_bp_typeid", "t2_product_typeid",
+    }
+    missing = required - set(params.keys())
+    if missing:
+        raise ValueError(f"Отсутствуют параметры инвента: {missing}")
+    if params["t1_bpc_runs"] < 1:
+        raise ValueError("t1_bpc_runs должен быть >= 1")
+
+    with get_connection() as conn:
+        conn.execute("""
+            INSERT INTO plan_invention (
+                plan_id, t1_bp_typeid, t1_bpc_runs,
+                t1_invention_job_cost_per_run, t2_manufacturing_job_cost_per_run,
+                datacore_a_typeid, datacore_a_qty,
+                datacore_b_typeid, datacore_b_qty,
+                decryptor_typeid, t2_bp_typeid, t2_product_typeid
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(plan_id) DO UPDATE SET
+                t1_bp_typeid = excluded.t1_bp_typeid,
+                t1_bpc_runs = excluded.t1_bpc_runs,
+                t1_invention_job_cost_per_run = excluded.t1_invention_job_cost_per_run,
+                t2_manufacturing_job_cost_per_run = excluded.t2_manufacturing_job_cost_per_run,
+                datacore_a_typeid = excluded.datacore_a_typeid,
+                datacore_a_qty = excluded.datacore_a_qty,
+                datacore_b_typeid = excluded.datacore_b_typeid,
+                datacore_b_qty = excluded.datacore_b_qty,
+                decryptor_typeid = excluded.decryptor_typeid,
+                t2_bp_typeid = excluded.t2_bp_typeid,
+                t2_product_typeid = excluded.t2_product_typeid
+        """, (
+            plan_id,
+            params["t1_bp_typeid"],
+            params["t1_bpc_runs"],
+            params["t1_invention_job_cost_per_run"],
+            params["t2_manufacturing_job_cost_per_run"],
+            params["datacore_a_typeid"],
+            params["datacore_a_qty"],
+            params["datacore_b_typeid"],
+            params["datacore_b_qty"],
+            params.get("decryptor_typeid"),
+            params["t2_bp_typeid"],
+            params["t2_product_typeid"],
+        ))
+
+
+def get_plan_invention(plan_id: int) -> Optional[Dict[str, Any]]:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM plan_invention WHERE plan_id = ?", (plan_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+
+# ==========================================
+# 11. Пользовательские BPC (совместимость старого API поверх `blueprint`)
+#     Переходный слой: id BPC = bp_typeid (PK таблицы blueprint составной).
+#     будет убран, когда GUI перейдёт на нативный API (GUI-шаг).
+# ==========================================
+
+def _bpc_entry_to_legacy(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Преобразует строку таблицы `blueprint` в формат старого user_bpc."""
+    return {
+        'id': row['bp_typeid'],
+        'bp_typeid': row['bp_typeid'],
+        'kind': row['kind'],
+        'label': f"BP {row['bp_typeid']} (ME {row['me']}, runs {row['max_runs']})",
+        'max_runs': row['max_runs'],
+        'me_current': row['me'],
+        'te_current': row['te'],
+        'source_type': row['source'] or '',
+        'base_cost': row['base_cost'],
+        'job_cost_per_run': row['job_cost_per_run'],
+        'quantity': row['quantity'],
+    }
+
 
 def create_user_bpc(
         bp_typeid: int,
-        label: str,
+        label: Optional[str] = None,
         me: int = 0,
         te: int = 0,
         max_runs: int = 1,
         is_t2: bool = False,
-        source_type: str = 'copy',
+        source_type: Optional[str] = None,
         base_cost: float = 0.0,
-) -> Optional[int]:
-    # 1. Проверяем, нет ли уже точно такого же BPC
-    existing_id = find_identical_bpc(
-        bp_typeid, max_runs, me, te, source_type, base_cost
+        job_cost_per_run: float = 0.0,
+) -> int:
+    """
+    Создаёт/обновляет запись BPC в таблице `blueprint`.
+    Возвращает id BPC (= bp_typeid). Совместим со старым вызовом из new_bpc.py:
+    label и is_t2 принимаются, но не хранятся (в новой схеме нет колонки label;
+    T2 BPC и T1 BPC различаются typeid'ом продукта).
+    """
+    upsert_blueprint(
+        bp_typeid=bp_typeid,
+        kind="bpc",
+        me=me,
+        te=te,
+        max_runs=max_runs,
+        source=source_type,
+        base_cost=base_cost,
+        job_cost_per_run=job_cost_per_run,
     )
-    if existing_id:
-        return existing_id
+    return bp_typeid
 
-    # 2. Если нет — создаём новый. Но нужно проверить уникальность label.
-    final_label = label
-    counter = 1
 
+def list_user_bpcs_for_bp_with_source(bp_typeid: int) -> List[Dict[str, Any]]:
+    """BPC-записи для чертежа в старом формате (для combo в GUI)."""
     with get_connection() as conn:
-        # Ищем, занято ли такое имя
-        while True:
-            row = conn.execute(
-                "SELECT id FROM user_bpc WHERE label = ?", (final_label,)
-            ).fetchone()
-
-            if not row:
-                break  # Имя свободно, выходим из цикла
-
-            # Имя занято, добавляем суффикс
-            final_label = f"{label} ({counter})"
-            counter += 1
-
-        try:
-            cur = conn.execute(
-                "INSERT INTO user_bpc (bp_typeid, label, me_current, te_current, max_runs, is_t2) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (bp_typeid, final_label, me, te, max_runs, 1 if is_t2 else 0),
-            )
-            bpc_id = cur.lastrowid
-            conn.execute(
-                "INSERT INTO bpc_sources (user_bpc_id, source_type, base_cost) VALUES (?, ?, ?)",
-                (bpc_id, source_type, base_cost),
-            )
-            conn.commit()
-            return bpc_id
-        except sqlite3.IntegrityError as e:
-            print(f"⚠️ Ошибка при создании BPC: {e}")
-            return None
-
-
-def get_user_bpc_by_label(label: str) -> Optional[Dict[str, Any]]:
-    with get_connection() as conn:
-        row = conn.execute("SELECT * FROM user_bpc WHERE label = ?", (label,)).fetchone()
-        return dict(row) if row else None
-
-
-def list_user_bpcs() -> List[Dict[str, Any]]:
-    with get_connection() as conn:
-        rows = conn.execute("SELECT * FROM user_bpc ORDER BY created_at DESC").fetchall()
-        return [dict(r) for r in rows]
+        rows = conn.execute(
+            "SELECT * FROM blueprint WHERE bp_typeid = ? AND kind = 'bpc' ORDER BY bp_typeid",
+            (bp_typeid,),
+        ).fetchall()
+    return [_bpc_entry_to_legacy(dict(r)) for r in rows]
 
 
 def get_user_bpcs_for_bp(bp_typeid: int) -> List[Dict[str, Any]]:
     with get_connection() as conn:
         rows = conn.execute(
-            "SELECT * FROM user_bpc WHERE bp_typeid = ?", (bp_typeid,)
+            "SELECT * FROM blueprint WHERE bp_typeid = ? AND kind = 'bpc'",
+            (bp_typeid,),
         ).fetchall()
-        return [dict(r) for r in rows]
+    return [dict(r) for r in rows]
 
 
-def list_user_bpcs_for_bp_with_source(bp_typeid: int) -> List[Dict[str, Any]]:
-    with get_connection() as conn:
-        rows = conn.execute("""
-            SELECT
-                b.id, b.label, b.me_current, b.te_current,
-                b.max_runs, b.is_t2, b.created_at,
-                s.source_type, s.base_cost
-            FROM user_bpc b
-            LEFT JOIN bpc_sources s ON s.user_bpc_id = b.id
-            WHERE b.bp_typeid = ?
-            ORDER BY b.id DESC
-        """, (bp_typeid,)).fetchall()
-        return [dict(r) for r in rows]
+def list_user_bpcs(kind: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Все пользовательские записи чертежей (по умолчанию только BPC)."""
+    return list_blueprints(kind if kind is not None else "bpc")
 
-def find_manufacturable_products(search_text: str, limit: int = 20) -> List[Dict[str, Any]]:
-    """Ищет продукты, у которых есть manufacturing-чертёж, по части названия."""
-    search = f"%{search_text.lower()}%"
-    with get_connection() as conn:
-        rows = conn.execute("""
-            SELECT DISTINCT i.typeid, i.name_en, i.name_ru, bp.blueprint_typeid
-            FROM items i
-            JOIN blueprint_products bp ON bp.product_typeid = i.typeid AND bp.activity = 'manufacturing'
-            WHERE LOWER(COALESCE(i.name_en, '')) LIKE ?
-               OR LOWER(COALESCE(i.name_ru, '')) LIKE ?
-            LIMIT ?
-        """, (search, search, limit)).fetchall()
-        return [dict(r) for r in rows]
+
+def get_user_bpc_by_label(bp_typeid: int, label: str) -> Optional[Dict[str, Any]]:
+    """
+    Поиск по синтетической метке (в новой схеме нет колонки label).
+    Возвращает старую-формат запись или None.
+    """
+    for entry in list_user_bpcs_for_bp_with_source(bp_typeid):
+        if entry['label'] == label:
+            return entry
+    return None
+
 
 def find_identical_bpc(
         bp_typeid: int,
-        max_runs: int,
         me: int,
         te: int,
-        source_type: str,
-        base_cost: float
-) -> Optional[int]:
-    """
-    Ищет BPC с точно такими же параметрами.
-    Возвращает ID существующего BPC или None.
-    """
-    with get_connection() as conn:
-        row = conn.execute("""
-            SELECT b.id 
-            FROM user_bpc b
-            JOIN bpc_sources s ON s.user_bpc_id = b.id
-            WHERE b.bp_typeid = ? 
-              AND b.max_runs = ? 
-              AND b.me_current = ? 
-              AND b.te_current = ?
-              AND s.source_type = ?
-              AND ABS(s.base_cost - ?) < 0.01  -- Сравнение float с погрешностью
-            LIMIT 1
-        """, (bp_typeid, max_runs, me, te, source_type, base_cost)).fetchone()
+        max_runs: int,
+        base_cost: float = 0.0,
+) -> Optional[Dict[str, Any]]:
+    """Аналог find_identical_blueprint для kind='bpc'."""
+    row = find_identical_blueprint(bp_typeid, "bpc", me, te, max_runs, base_cost)
+    return row
 
-        return row['id'] if row else None
+
+# ==========================================
+# 12. Страховка для оставшихся старых импортов
+# ==========================================
+
+def _deprecated_write(func_name: str):
+    """Заглушка для функций старой схемы: бросает ошибку."""
+    def stub(*args, **kwargs):
+        raise NotImplementedError(
+            f"Функция {func_name}() удалена при рефакторинге: старые таблицы "
+            f"user_bpc/bpc_sources/production_scenarios больше не существуют. "
+            f"Используй новые функции db_manager (upsert_blueprint, "
+            f"create_production_plan и т.д.)."
+        )
+    stub.__name__ = func_name
+    stub.__doc__ = "DEPRECATED. Заглушка переходного периода."
+    return stub
+
+
+def __getattr__(name: str):
+    """
+    Страховка: любое неизвестное старое имя импортируется как заглушка,
+    бросющая понятную ошибку при вызове (импорт не падает).
+    """
+    if name.startswith("_"):
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return _deprecated_write(name)

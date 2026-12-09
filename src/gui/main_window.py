@@ -6,6 +6,7 @@ from PySide6.QtCore import Qt
 from src.gui.pages.overview import OverviewPage
 from src.gui.pages.scenario_editor import ScenarioEditorPage
 from src.gui.window_chrome import enable_dark_title_bar
+from src.gui.debug_console import DebugConsole, install_debug_logging, setup_core_logging
 
 # Единый отступ для левого края логотипа и текста навигации
 MARGIN_LEFT = 24
@@ -16,6 +17,10 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("OCSD Flow")
         self.resize(1200, 800)
+
+        # Настройка логирования проекта (до создания страниц —
+        # всё, что залогируют страницы на старте, попадёт в панель)
+        setup_core_logging()
 
         enable_dark_title_bar(self)
 
@@ -124,6 +129,13 @@ class MainWindow(QMainWindow):
 
         body_layout.addWidget(self.stack)
         root_layout.addWidget(body_widget)
+
+        # ==========================================
+        # 3. ОТЛАДОЧНАЯ ПАНЕЛЬ (низ окна, свёрнута)
+        # ==========================================
+        self.debug_console = DebugConsole()
+        root_layout.addWidget(self.debug_console)
+        install_debug_logging(self.debug_console)
 
         # Связи
         self.btn_overview.clicked.connect(lambda: self._switch_page(0, "Industry | Overview"))

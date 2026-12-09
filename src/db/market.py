@@ -3,10 +3,10 @@ from typing import Optional, Dict, Any, List
 from src.db.db_manager import get_connection
 
 # Регионы
-REGION_THE_FORGE = 10000002    # Jita
-REGION_DELVE = 10000060
-REGION_DOMAIN = 10000043       # Amarr
-REGION_SINQ_LAISON = 10000032  # Dodixie
+REGION_THE_FORGE = 10000002    # The Forge (стоит Jita, system 30000142)
+REGION_DELVE = 10000060        # Delve
+REGION_DOMAIN = 10000043       # Domain (стоит Amarr, system 30002187)
+REGION_SINQ_LAISON = 10000032  # Sinq Laison (стоит Dodixie, system 30002659)
 
 # Системы
 SYSTEM_JITA = 30000142

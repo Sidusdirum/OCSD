@@ -1,9 +1,46 @@
+"""
+profit.py — Step 5b/6: production plan economics (per-node model).
+
+Changes vs Step 5 (v1):
+- cost_jobs is per-node: root job cost + sum over produced nodes of
+  node.job_cost_per_run * node.actual_runs (fields come from tree_builder
+  per-node model; legacy trees without these fields contribute 0);
+- jobs_needed accounts for product_quantity:
+      jobs = ceil(total_product_qty / (max_runs * product_quantity))
+  root pq is derived from the plan's blueprint (SDE) or passed explicitly;
+- bpc_shortage: actual root runs exceeding what the BPC can produce
+  (quantity * max_runs);
+- invention failure (ValueError from calculate_invention_cost, e.g. zero
+  chance) is captured into report.invention_error instead of crashing;
+- (v3) invention_attempts: number of invention attempts (T2 BPCs needed);
+- (v3) _collect_purchased_items: reaction nodes (produce=True,
+  has_own_bp=False, activity='reaction') are NOT purchased; their raw
+  children are.
+
+Public API (calculate_profit signature, ProfitReport/PurchasedItem fields)
+is backward compatible; only new optional parameter and new report fields.
+"""
+import itertools
+import logging
 from dataclasses import dataclass, field
 from typing import List, Dict, Any, Optional
 import math
 
-from src.db.db_manager import get_connection, get_item_name
+from src.db.db_manager import (
+    get_item_name,
+    get_production_plan,
+    get_blueprint_entry,
+    get_blueprint_row,
+    get_plan_invention,
+    get_app_settings,
+)
 from src.db.market import get_prices_bulk, DEFAULT_REGION_ID
+from src.core.invention import VirtualT2BPC, calculate_invention_cost
+
+log = logging.getLogger("ocsd.core.profit")
+
+# Unique tag for each calculation run (correlates log lines of one report)
+_REPORT_SEQ = itertools.count(1)
 
 
 @dataclass
@@ -48,19 +85,45 @@ class ProfitReport:
     is_invention: bool = False
     invention_cost: float = 0.0
     invention_chance: Optional[float] = None
+    # New in Step 5b:
+    invention_error: Optional[str] = None   # e.g. zero chance / calc failure
+    bpc_shortage: int = 0                   # root runs beyond BPC capacity
+    # New in v3 (Step 6):
+    invention_attempts: int = 0             # T2 BPCs (invention attempts) needed
 
+
+# ==========================================
+# Helper functions
+# ==========================================
 
 def _collect_purchased_items(tree: List[Dict[str, Any]]) -> Dict[int, int]:
-    """Собирает только те узлы, которые мы покупаем (produce=False или нет BPC)."""
+    """
+    Collects nodes we purchase.
+
+    A node is purchased when:
+      - produce=False (user buys it), OR
+      - it is produced but has no own blueprint and is not a reaction
+        (fallback for malformed trees).
+    Reaction nodes (activity='reaction', produce=True, has_own_bp=False)
+    are NOT purchased: their raw children are.
+    """
     items: Dict[int, int] = {}
 
     def traverse(node):
         tid = node.get("typeid")
         produce = node.get("produce", False)
         has_bp = node.get("has_own_bp", False)
-        if not produce or not has_bp:
-            if tid is not None:
-                items[tid] = items.get(tid, 0) + node.get("qty", 0)
+        is_reaction = node.get("activity") == "reaction"
+
+        purchased = False
+        if not produce:
+            purchased = True
+        elif not has_bp and not is_reaction:
+            purchased = True
+
+        if purchased and tid is not None:
+            items[tid] = items.get(tid, 0) + node.get("qty", 0)
+
         for child in node.get("children", []):
             traverse(child)
 
@@ -70,7 +133,7 @@ def _collect_purchased_items(tree: List[Dict[str, Any]]) -> Dict[int, int]:
 
 
 def _price_used(p: Optional[Dict[str, Any]], price_mode: str, side: str) -> Optional[float]:
-    """Возвращает цену для расчёта."""
+    """Returns price for calculation."""
     if not p:
         return None
 
@@ -84,97 +147,203 @@ def _price_used(p: Optional[Dict[str, Any]], price_mode: str, side: str) -> Opti
     return p.get("sell_percentile") if side == "sell" else p.get("buy_percentile")
 
 
+# ==========================================
+# Step 5b helpers
+# ==========================================
+
+def _derive_root_product_quantity(
+        plan: Optional[Dict[str, Any]],
+        override: Optional[int],
+) -> int:
+    """
+    product_quantity of the root blueprint:
+    explicit override > plan's SDE row > 1.
+    """
+    if override is not None:
+        return max(1, int(override))
+    if plan:
+        sde = get_blueprint_row(plan['blueprint_bp_typeid'], plan['activity'])
+        if sde and sde.get('product_quantity'):
+            return int(sde['product_quantity'])
+    return 1
+
+
+def _node_job_costs(tree: List[Dict[str, Any]]) -> float:
+    """
+    Sum of job costs over produced nodes (per-node model from tree_builder):
+        node.job_cost_per_run * node.actual_runs
+    Nodes without these fields (legacy trees) contribute 0.
+    """
+    total = 0.0
+
+    def walk(nodes: List[Dict[str, Any]]) -> None:
+        nonlocal total
+        for n in nodes:
+            if n.get("produce") and n.get("has_own_bp"):
+                job_cost = n.get("job_cost_per_run") or 0.0
+                runs = n.get("actual_runs") or 0
+                cost = job_cost * runs
+                if cost > 0:
+                    log.debug(
+                        "node job: bp=%s (%s) job_cost=%s runs=%s -> %.2f",
+                        n.get("typeid"), n.get("name"), job_cost, runs, cost,
+                    )
+                total += cost
+            walk(n.get("children", []))
+
+    walk(tree)
+    return total
+
+
+# ==========================================
+# Main calculation
+# ==========================================
+
 def calculate_profit(
         tree: List[Dict[str, Any]],
         total_product_qty: int,
         product_typeid: int,
-        scenario_id: Optional[int] = None,
+        scenario_id: Optional[int] = None,   # plan id (production_plan.id)
         region_id: int = DEFAULT_REGION_ID,
         price_mode: str = "default",
-        # --- Параметры для "живого" расчёта (если scenario_id=None или для переопределения) ---
+        # --- Live-calc parameters (override the plan) ---
         job_cost_per_run: Optional[float] = None,
         user_bpc_id: Optional[int] = None,
         bpc_max_runs: Optional[int] = None,
         is_invention_scenario: Optional[bool] = None,
+        root_product_quantity: Optional[int] = None,
 ) -> ProfitReport:
     """
-    Считает экономику сценария.
-    - Если передан scenario_id, базовые параметры (job_cost, user_bpc_id, bpc_max_runs)
-      берутся из БД, но могут быть переопределены явными аргументами.
-    - Если scenario_id=None, используются переданные аргументы (или дефолты).
+    Calculates plan economics (former scenario economics).
+    - scenario_id (plan id): BPC params and invention flag come from the DB,
+      overridable by explicit arguments.
+    - scenario_id=None: uses the passed arguments (or defaults).
     """
-    # 1. Загружаем данные сценария (если есть ID)
-    scenario = None
-    if scenario_id is not None:
-        with get_connection() as conn:
-            row = conn.execute(
-                "SELECT * FROM production_scenarios WHERE id = ?", (scenario_id,)
-            ).fetchone()
-            scenario = dict(row) if row else None
+    report_id = next(_REPORT_SEQ)
+    log.debug("=== report #%s start: plan=%s product=%s qty=%s mode=%s",
+              report_id, scenario_id, product_typeid, total_product_qty,
+              price_mode)
 
-    # 2. Определяем параметры
-    if scenario:
-        eff_job_cost = job_cost_per_run if job_cost_per_run is not None else scenario.get('job_cost_per_run', 0.0)
-        eff_bpc_id = user_bpc_id if user_bpc_id is not None else scenario.get('user_bpc_id')
-        eff_bpc_runs = bpc_max_runs if bpc_max_runs is not None else scenario.get('bpc_max_runs', 1)
-        eff_is_invention = is_invention_scenario if is_invention_scenario is not None else (scenario.get('is_invention_scenario', 0) == 1)
-        sales_tax = scenario.get('sales_tax_percent', 2.5) / 100
-        broker_fee = scenario.get('broker_fee_percent', 3.0) / 100
+    # 1. Load plan and related records (if id given)
+    plan = get_production_plan(scenario_id) if scenario_id is not None else None
+    blueprint_entry = None
+    invention_params = None
+    if plan:
+        blueprint_entry = get_blueprint_entry(
+            plan['blueprint_bp_typeid'], plan['blueprint_kind']
+        )
+        invention_params = get_plan_invention(scenario_id)
+
+    # 2. Global taxes from app_settings
+    settings = get_app_settings()
+    sales_tax = settings['sales_tax_percent'] / 100.0
+    broker_fee = settings['broker_fee_percent'] / 100.0
+
+    # 3. Resolve parameters (explicit args > plan > defaults)
+    if blueprint_entry:
+        eff_job_cost = job_cost_per_run if job_cost_per_run is not None \
+            else blueprint_entry.get('job_cost_per_run', 0.0)
+        eff_bpc_runs = bpc_max_runs if bpc_max_runs is not None \
+            else blueprint_entry.get('max_runs', 1)
+        eff_bpc_id = user_bpc_id if user_bpc_id is not None \
+            else plan['blueprint_bp_typeid']
     else:
         eff_job_cost = job_cost_per_run if job_cost_per_run is not None else 0.0
-        eff_bpc_id = user_bpc_id
         eff_bpc_runs = bpc_max_runs if bpc_max_runs is not None else 1
-        eff_is_invention = is_invention_scenario if is_invention_scenario is not None else False
-        sales_tax = 2.5 / 100
-        broker_fee = 3.0 / 100
+        eff_bpc_id = user_bpc_id
 
-    # 3. Job Cost
-    cost_jobs = eff_job_cost * total_product_qty
+    # Invention flag: explicit arg > presence of plan_invention
+    if is_invention_scenario is not None:
+        eff_is_invention = is_invention_scenario
+    else:
+        eff_is_invention = invention_params is not None
 
-    # 4. BPC Cost
+    log.debug(
+        "report #%s params: bpc=%s runs=%s job_cost=%s taxes=%.2f%%/%.2f%% "
+        "invention=%s plan=%s",
+        report_id, eff_bpc_id, eff_bpc_runs, eff_job_cost,
+        sales_tax * 100, broker_fee * 100, eff_is_invention,
+        f"#{scenario_id} '{plan['label']}'" if plan else None,
+        )
+
+    # 4. Root jobs (Step 5b: product_quantity aware)
+    root_pq = _derive_root_product_quantity(plan, root_product_quantity)
+    if eff_bpc_runs > 0:
+        jobs_root = math.ceil(total_product_qty / (eff_bpc_runs * root_pq))
+    else:
+        jobs_root = 0
+    actual_runs_root = jobs_root * eff_bpc_runs
+    cost_jobs_root = eff_job_cost * actual_runs_root
+
+    log.debug(
+        "report #%s root jobs: pq=%s jobs=%s actual_runs=%s "
+        "job_cost=%s -> cost_root=%.2f",
+        report_id, root_pq, jobs_root, actual_runs_root,
+        eff_job_cost, cost_jobs_root,
+    )
+
+    # 5. Per-node job costs (produced nodes with own blueprint)
+    cost_jobs_nodes = _node_job_costs(tree)
+    cost_jobs = cost_jobs_root + cost_jobs_nodes
+
+    # 6. BPC shortage: root runs beyond BPC capacity (quantity * max_runs)
+    bpc_shortage = 0
+    if eff_bpc_id:
+        entry = blueprint_entry if (
+                blueprint_entry and plan
+                and plan['blueprint_bp_typeid'] == eff_bpc_id
+        ) else get_blueprint_entry(eff_bpc_id, 'bpc')
+        if entry:
+            capacity = (entry.get('quantity', 1) or 1) * (entry.get('max_runs', 1) or 1)
+            bpc_shortage = max(0, actual_runs_root - capacity)
+            if bpc_shortage > 0:
+                log.warning(
+                    "report #%s BPC shortage: actual_runs=%s capacity=%s "
+                    "(quantity=%s max_runs=%s) -> shortage=%s",
+                    report_id, actual_runs_root, capacity,
+                    entry.get('quantity'), entry.get('max_runs'), bpc_shortage,
+                )
+
+    # 7. BPC cost
     cost_bpc = 0.0
-    bpc_data = None
-    virtual_bpc = None
+    virtual_bpc: Optional[VirtualT2BPC] = None
+    invention_error: Optional[str] = None
+    invention_attempts = 0
 
-    if eff_is_invention:
-        # Инвент (загрузка из scenario_invention, если есть ID сценария)
-        if scenario_id:
-            with get_connection() as conn:
-                inv_row = conn.execute(
-                    "SELECT * FROM scenario_invention WHERE scenario_id = ?", (scenario_id,)
-                ).fetchone()
-                if inv_row:
-                    inv = dict(inv_row)
-                    from src.core.invention import calculate_invention_cost
-                    virtual_bpc = calculate_invention_cost(
-                        t2_product_typeid=inv['t2_product_typeid'],
-                        datacore_a_typeid=inv['datacore_a_typeid'],
-                        datacore_a_qty=inv['datacore_a_qty'],
-                        datacore_b_typeid=inv['datacore_b_typeid'],
-                        datacore_b_qty=inv['datacore_b_qty'],
-                        decryptor_typeid=inv['decryptor_typeid'],
-                        base_chance_override=inv['base_chance'],
-                        t1_bpc_cost_per_run=inv['t1_bpc_cost_per_run'],
-                        region_id=region_id,
-                    )
+    if eff_is_invention and invention_params:
+        try:
+            virtual_bpc = calculate_invention_cost(
+                t1_bp_typeid=invention_params['t1_bp_typeid'],
+                decryptor_typeid=invention_params['decryptor_typeid'],
+                t1_job_cost_per_attempt=invention_params['t1_invention_job_cost_per_run'],
+                region_id=region_id,
+            )
+        except ValueError as exc:
+            invention_error = str(exc)
+            log.warning("report #%s invention failed: %s", report_id, exc)
         if virtual_bpc:
-            jobs_needed = math.ceil(total_product_qty / eff_bpc_runs)
-            cost_bpc = virtual_bpc.expected_cost * jobs_needed
+            # How many T2 BPCs are needed to cover the whole volume
+            if virtual_bpc.runs > 0:
+                invention_attempts = math.ceil(total_product_qty / virtual_bpc.runs)
+            cost_bpc = virtual_bpc.expected_cost * invention_attempts
+            log.info(
+                "report #%s invention: chance=%.4f attempts=%s "
+                "expected_per_attempt=%.2f total_bpc_cost=%.2f",
+                report_id, virtual_bpc.success_chance, invention_attempts,
+                virtual_bpc.expected_cost, cost_bpc,
+            )
     elif eff_bpc_id:
-        with get_connection() as conn:
-            row = conn.execute("""
-                SELECT b.*, s.source_type, s.base_cost
-                FROM user_bpc b
-                LEFT JOIN bpc_sources s ON s.user_bpc_id = b.id
-                WHERE b.id = ?
-            """, (eff_bpc_id,)).fetchone()
-            if row:
-                bpc_data = dict(row)
-                if bpc_data.get('source_type') in ('market', 'copy'):
-                    jobs_needed = math.ceil(total_product_qty / bpc_data['max_runs'])
-                    cost_bpc = bpc_data['base_cost'] * jobs_needed
+        entry = get_blueprint_entry(eff_bpc_id, 'bpc')
+        if entry:
+            base_cost = entry.get('base_cost', 0.0) or 0.0
+            if base_cost > 0:
+                cost_bpc = base_cost * jobs_root
+                log.debug(
+                    "report #%s BPC cost: base_cost=%s jobs=%s -> %.2f",
+                    report_id, base_cost, jobs_root, cost_bpc,
+                )
 
-    # 5. Закупки (материалы)
+    # 8. Purchases (materials)
     purchased = _collect_purchased_items(tree)
     prices = get_prices_bulk(list(purchased.keys()) + [product_typeid], region_id)
 
@@ -196,13 +365,26 @@ def calculate_profit(
         )
         if unit is None or unit == 0:
             missing.append(tid)
+            log.warning(
+                "report #%s price missing for purchased item %s (%s) "
+                "-> excluded from materials cost", report_id, tid, item.name,
+            )
         else:
             item.unit_price_used = unit
             item.total_price_used = qty * unit
             cost_materials += item.total_price_used
+            log.debug(
+                "report #%s purchase: %s (%s) qty=%s unit=%s -> %.2f",
+                report_id, tid, item.name, qty, unit, item.total_price_used,
+            )
         purchased_report.append(item)
 
-    # 6. Цены готовой продукции
+    log.debug(
+        "report #%s materials total=%.2f (items=%s, missing=%s)",
+        report_id, cost_materials, len(purchased), missing,
+    )
+
+    # 9. Finished product prices
     pp = prices.get(product_typeid)
     product_buy_max = pp.get("max_buy_price") if pp else None
     product_buy_percentile = pp.get("buy_percentile") if pp else None
@@ -216,18 +398,38 @@ def calculate_profit(
     if unit_default is None or unit_default == 0:
         if product_typeid not in missing:
             missing.append(product_typeid)
+            log.warning(
+                "report #%s price missing for product %s (%s)",
+                report_id, product_typeid, get_item_name(product_typeid),
+            )
 
     revenue_gross_default = total_product_qty * (unit_default or 0.0)
     revenue_gross_best = total_product_qty * (unit_best or 0.0)
     revenue_gross_realistic = total_product_qty * (unit_realistic or 0.0)
 
-    # 7. Выручка после налогов
+    log.debug(
+        "report #%s revenue: unit_default=%s gross=%.2f",
+        report_id, unit_default, revenue_gross_default,
+    )
+
+    # 10. Revenue after taxes
     revenue_net_default = revenue_gross_default * (1 - sales_tax - broker_fee)
 
-    # 8. Итог
+    # 11. Total
     total_cost = cost_materials + cost_bpc + cost_jobs
     profit = revenue_net_default - total_cost
     margin = (profit / revenue_net_default * 100) if revenue_net_default > 0 else 0.0
+
+    log.info(
+        "report #%s DONE: revenue_net=%.2f | materials=%.2f bpc=%.2f "
+        "jobs=%.2f | total=%.2f | profit=%.2f (%.2f%%) | complete=%s "
+        "invention=%s chance=%s attempts=%s shortage=%s",
+        report_id, revenue_net_default, cost_materials, cost_bpc, cost_jobs,
+        total_cost, profit, margin, len(missing) == 0,
+        eff_is_invention,
+        f"{virtual_bpc.success_chance:.4f}" if virtual_bpc else None,
+        invention_attempts, bpc_shortage,
+                                    )
 
     return ProfitReport(
         cost_materials=cost_materials,
@@ -252,4 +454,7 @@ def calculate_profit(
         is_invention=eff_is_invention,
         invention_cost=cost_bpc if eff_is_invention else 0.0,
         invention_chance=virtual_bpc.success_chance if virtual_bpc else None,
+        invention_error=invention_error,
+        bpc_shortage=bpc_shortage,
+        invention_attempts=invention_attempts,
     )

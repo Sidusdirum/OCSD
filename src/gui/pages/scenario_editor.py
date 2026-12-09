@@ -11,7 +11,6 @@ from src.gui.models.tree_model import ProductionTreeModel
 from src.db.db_manager import (
     find_manufacturable_products,
     list_user_bpcs_for_bp_with_source,
-    get_connection,
     get_blueprint_row,
     get_item_name
 )
@@ -19,7 +18,8 @@ from src.core.bpc_management import (
     create_scenario,
     get_scenario_by_id,
     get_strategy_map_for_scenario,
-    set_component_strategy
+    set_component_strategy,
+    delete_plan
 )
 from src.core.tree_builder import build_scenario_tree
 from src.core.profit import calculate_profit
@@ -549,9 +549,7 @@ class ScenarioEditorPage(QWidget):
         )
 
         if reply == QMessageBox.Yes:
-            with get_connection() as conn:
-                conn.execute("DELETE FROM production_scenarios WHERE id = ?", (self.current_scenario_id,))
-                conn.commit()
+            delete_plan(self.current_scenario_id)
 
             self.current_scenario_id = None
             self.local_strategy = {}

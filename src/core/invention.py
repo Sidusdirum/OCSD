@@ -1,105 +1,302 @@
+"""
+invention.py — Step 3: expected T2 BPC cost via invention.
+
+The module is split into two layers:
+
+1. Pure functions (no DB):
+   - compute_invention_chance — chance formula (additive, provisional);
+   - compute_virtual_t2_bpc   — full VirtualT2BPC calculation from numbers.
+
+2. DB wrapper:
+   - calculate_invention_cost — loads invention SDE params, skill bonus,
+     datacores and prices, then delegates to the pure calculation.
+
+Chance formula (provisional, additive — to be revised during debugging):
+    chance = (base_chance + skill_bonus) * decryptor_multiplier
+where base_chance = blueprint_products.probability (SDE) for the T1 BPC
+invention row.
+"""
+import logging
 from dataclasses import dataclass
-from typing import Optional, List, Dict, Any
-import math
+from functools import lru_cache
+from typing import Any, Dict, List, Optional
 
 from src.db.db_manager import (
     get_connection,
-    get_invention_info_for_t2_product,
-    get_item_name,
+    get_invention_skill_bonus,
+    get_materials_for_blueprint,
 )
 from src.db.market import get_prices_bulk, DEFAULT_REGION_ID
 
+log = logging.getLogger("ocsd.core.invention")
 
-@dataclass
+# Fallback chance if the SDE invention row is not filled (for modules).
+DEFAULT_BASE_CHANCE = 0.34
+
+
+@dataclass(slots=True)
 class VirtualT2BPC:
-    bp_typeid: int
-    product_typeid: int
-    runs: int
-    me: int
-    te: int
-    expected_cost: float
-    success_chance: float
-    datacores: List[Dict[str, Any]]  # для отладки
+    """Calculation result: virtual T2 BPC obtained via invention."""
+    t1_bp_typeid: int
+    t2_bp_typeid: int
+    t2_product_typeid: int
+    runs: int                      # runs in T2 BPC (decryptor applied)
+    me: int                        # T2 BPC ME (after invention)
+    te: int                        # T2 BPC TE (after invention)
+    success_chance: float          # final invention chance (0..1)
+    expected_cost: float           # expected cost of the whole T2 BPC, ISK
+    expected_cost_per_run: float   # expected cost of one T2 BPC run, ISK
+    datacores: List[Dict[str, Any]]  # [{'typeid', 'quantity'}, ...] — debug
 
 
-def calculate_invention_cost(
+# ==========================================
+# Pure functions (no DB, testable)
+# ==========================================
+
+def compute_invention_chance(
+        base_chance: float,
+        skill_bonus: float = 0.0,
+        decryptor_multiplier: float = 1.0,
+) -> float:
+    """
+    Final invention chance.
+
+    Provisional additive formula (to be revised during debugging):
+        chance = (base_chance + skill_bonus) * decryptor_multiplier
+
+    Result is clamped to [0, 1].
+    """
+    chance = (base_chance + skill_bonus) * decryptor_multiplier
+    return min(1.0, max(0.0, chance))
+
+
+def compute_virtual_t2_bpc(
+        *,
+        t1_bp_typeid: int,
+        t2_bp_typeid: int,
         t2_product_typeid: int,
-        datacore_a_typeid: int,
-        datacore_a_qty: int,
-        datacore_b_typeid: int,
-        datacore_b_qty: int,
-        decryptor_typeid: Optional[int],
-        base_chance_override: Optional[float],
-        t1_bpc_cost_per_run: float = 0.0,
-        region_id: int = DEFAULT_REGION_ID,
-) -> Optional[VirtualT2BPC]:
+        base_chance: float,
+        skill_bonus: float = 0.0,
+        decryptor: Optional[Dict[str, Any]] = None,
+        datacores: Optional[List[Dict[str, Any]]] = None,
+        datacore_prices: Optional[Dict[int, float]] = None,
+        decryptor_price: float = 0.0,
+        t1_job_cost_per_attempt: float = 0.0,
+        t2_runs_per_bpc: int = 1,
+) -> VirtualT2BPC:
     """
-    Считает ожидаемую стоимость T2 BPC.
-    - t2_product_typeid: T2 продукт (например, Gila = 17715)
-    - базовый шанс из SDE (probability), если base_chance_override=None
-    - T1 BPC стоимость за ран: вводится вручную (0 если копируешь сам)
+    Pure VirtualT2BPC calculation. All inputs are numbers and dicts,
+    no DB access.
+
+    Raises:
+      ValueError — if the final chance <= 0 (invention impossible).
     """
-    info = get_invention_info_for_t2_product(t2_product_typeid)
-    if not info:
-        return None
+    datacores = datacores or []
+    datacore_prices = datacore_prices or {}
 
-    # Шанс: из SDE или override
-    base_chance = base_chance_override if base_chance_override is not None else info['probability']
-    if base_chance is None:
-        base_chance = 0.34  # fallback для модулей
-
-    chance = base_chance
+    # 1. Decryptor modifiers
     runs_mod = 0
     me_mod = 0
     te_mod = 0
-    decryptor_cost = 0.0
+    dec_multiplier = 1.0
+    if decryptor:
+        runs_mod = int(decryptor.get('runs_modifier', 0))
+        me_mod = int(decryptor.get('me_modifier', 0))
+        te_mod = int(decryptor.get('te_modifier', 0))
+        dec_multiplier = float(decryptor.get('chance_multiplier', 1.0))
 
-    if decryptor_typeid:
-        with get_connection() as conn:
-            dec = conn.execute(
-                "SELECT * FROM decryptors WHERE typeid = ?", (decryptor_typeid,)
-            ).fetchone()
-            if dec:
-                dec = dict(dec)
-                chance *= dec['chance_multiplier']
-                runs_mod = dec['runs_modifier']
-                me_mod = dec['me_modifier']
-                te_mod = dec['te_modifier']
+    # 2. Chance
+    chance = compute_invention_chance(base_chance, skill_bonus, dec_multiplier)
+    if chance <= 0:
+        log.warning(
+            "invention impossible: chance <= 0 (base=%s skill=%s dec_mult=%s)",
+            base_chance, skill_bonus, dec_multiplier,
+        )
+        raise ValueError(
+            f"Invention chance <= 0 (base={base_chance}, skill={skill_bonus}, "
+            f"dec_mult={dec_multiplier}) — invention impossible."
+        )
 
-    # Цены дейтакоров и декриптора
-    price_ids = [datacore_a_typeid, datacore_b_typeid]
+    # 3. Cost of one attempt
+    datacore_cost = sum(
+        float(datacore_prices.get(dc['typeid'], 0.0)) * float(dc['quantity'])
+        for dc in datacores
+    )
+    cost_per_attempt = t1_job_cost_per_attempt + datacore_cost + decryptor_price
+
+    # 4. Expected cost
+    expected_cost = cost_per_attempt / chance
+
+    # 5. Final BPC parameters
+    #    Base ME/TE of an invented BPC: 2/4 (inherited from the original
+    #    calculation; to be verified against real data during debugging).
+    runs = max(1, int(t2_runs_per_bpc) + runs_mod)
+    me = max(0, 2 + me_mod)
+    te = max(0, 4 + te_mod)
+
+    log.debug(
+        "invention calc: t1_bp=%s base=%s skill=%s dec_mult=%s -> chance=%.4f | "
+        "attempt_cost=%.2f (dc=%.2f dec=%.2f t1_job=%.2f) -> expected=%.2f | "
+        "runs=%s me=%s te=%s",
+        t1_bp_typeid, base_chance, skill_bonus, dec_multiplier, chance,
+        cost_per_attempt, datacore_cost, decryptor_price,
+        t1_job_cost_per_attempt, expected_cost, runs, me, te,
+    )
+
+    return VirtualT2BPC(
+        t1_bp_typeid=t1_bp_typeid,
+        t2_bp_typeid=t2_bp_typeid,
+        t2_product_typeid=t2_product_typeid,
+        runs=runs,
+        me=me,
+        te=te,
+        success_chance=chance,
+        expected_cost=expected_cost,
+        expected_cost_per_run=expected_cost / runs,
+        datacores=list(datacores),
+    )
+
+
+# ==========================================
+# DB access (thin layer over the pure calculation)
+# ==========================================
+
+@lru_cache(maxsize=32)
+def _get_decryptor(decryptor_typeid: int) -> Optional[Dict[str, Any]]:
+    """Cached decryptor lookup from the `decryptors` table."""
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT typeid, name, chance_multiplier, runs_modifier, "
+            "       me_modifier, te_modifier "
+            "FROM decryptors WHERE typeid = ?",
+            (decryptor_typeid,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def get_invention_params_for_t1_bp(t1_bp_typeid: int) -> Optional[Dict[str, Any]]:
+    """
+    Invention params for a T1 blueprint (from SDE blueprint_products):
+      t2_bp_typeid, t2_runs_per_bpc, probability.
+    None if the T1 blueprint has no invention activity.
+    """
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT product_typeid AS t2_bp_typeid,
+                   quantity       AS t2_runs_per_bpc,
+                   probability
+            FROM blueprint_products
+            WHERE blueprint_typeid = ? AND activity = 'invention'
+            LIMIT 1
+            """,
+            (t1_bp_typeid,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def _price_or_zero(prices: Dict[int, Dict[str, Any]], typeid: int) -> float:
+    """Unit price; 0.0 if the item is missing from the snapshot or price is None."""
+    p = prices.get(typeid)
+    if not p:
+        return 0.0
+    val = p.get('min_sell_price')
+    return float(val) if val is not None else 0.0
+
+
+def calculate_invention_cost(
+        t1_bp_typeid: int,
+        skill_bonus: Optional[float] = None,
+        decryptor_typeid: Optional[int] = None,
+        base_chance_override: Optional[float] = None,
+        t1_job_cost_per_attempt: float = 0.0,
+        region_id: int = DEFAULT_REGION_ID,
+) -> Optional[VirtualT2BPC]:
+    """
+    Expected T2 BPC cost via invention of a T1 BPC.
+
+    Loads from the DB: invention params (SDE), skill_bonus
+    (invention_skills unless passed), datacores (SDE invention materials
+    of the T1 BP), datacore and decryptor prices. Then delegates to
+    compute_virtual_t2_bpc.
+
+    Returns None if the T1 blueprint has no invention activity in SDE.
+    Raises ValueError if the chance <= 0.
+    """
+    # 1. SDE invention params
+    inv = get_invention_params_for_t1_bp(t1_bp_typeid)
+    if not inv:
+        log.debug(
+            "no invention activity for t1_bp=%s -> None", t1_bp_typeid
+        )
+        return None
+
+    t2_bp_typeid = inv['t2_bp_typeid']
+    t2_runs_per_bpc = int(inv['t2_runs_per_bpc'] or 1)
+
+    # 2. T2 product (via the T2 blueprint manufacturing row)
+    from src.db.db_manager import get_blueprint_row
+    t2_bp_row = get_blueprint_row(t2_bp_typeid)
+    t2_product_typeid = t2_bp_row['product_typeid'] if t2_bp_row else t2_bp_typeid
+
+    # 3. Chance: base (SDE or override) + skill bonus
+    base_chance = base_chance_override
+    if base_chance is None:
+        base_chance = inv['probability']
+    if base_chance is None:
+        base_chance = DEFAULT_BASE_CHANCE
+        log.warning(
+            "SDE probability is NULL for t1_bp=%s -> fallback %s",
+            t1_bp_typeid, DEFAULT_BASE_CHANCE,
+        )
+
+    if skill_bonus is None:
+        skill_bonus = get_invention_skill_bonus(t1_bp_typeid)
+
+    # 4. Datacores (invention materials of the T1 BP)
+    materials = get_materials_for_blueprint(t1_bp_typeid, 'invention')
+    datacores = [{'typeid': tid, 'quantity': qty} for tid, qty in materials.items()]
+    if len(materials) != 2:
+        log.warning(
+            "unexpected datacore count for t1_bp=%s: %s (expected 2)",
+            t1_bp_typeid, len(materials),
+        )
+
+    # 5. Prices (datacores + decryptor, one bulk query)
+    price_ids = list(materials.keys())
     if decryptor_typeid:
         price_ids.append(decryptor_typeid)
     prices = get_prices_bulk(price_ids, region_id)
 
-    def _price(tid):
-        p = prices.get(tid)
-        return p.get("min_sell_price") if p else 0.0
+    missing_prices = [tid for tid in price_ids if tid not in prices]
+    if missing_prices:
+        log.warning(
+            "prices missing for invention inputs %s (treated as 0)",
+            missing_prices,
+        )
 
-    dc_a_cost = _price(datacore_a_typeid) * datacore_a_qty
-    dc_b_cost = _price(datacore_b_typeid) * datacore_b_qty
-    if decryptor_typeid:
-        decryptor_cost = _price(decryptor_typeid)
+    decryptor = _get_decryptor(decryptor_typeid) if decryptor_typeid else None
+    decryptor_price = _price_or_zero(prices, decryptor_typeid) if decryptor_typeid else 0.0
 
-    cost_per_attempt = t1_bpc_cost_per_run + dc_a_cost + dc_b_cost + decryptor_cost
-    expected_cost = cost_per_attempt / chance if chance > 0 else float('inf')
+    log.debug(
+        "invention inputs: t1_bp=%s t2_bp=%s runs_per_bpc=%s base=%s "
+        "skill=%s decryptor=%s datacores=%s",
+        t1_bp_typeid, t2_bp_typeid, t2_runs_per_bpc, base_chance,
+        skill_bonus, decryptor_typeid,
+        {dc['typeid']: dc['quantity'] for dc in datacores},
+    )
 
-    # Характеристики T2 BPC
-    base_runs = info['t2_runs_per_bpc']
-    t2_runs = max(1, base_runs + runs_mod)
-    t2_me = max(0, 2 + me_mod)
-    t2_te = max(0, 4 + te_mod)
-
-    # Определяем, корабль ли T2 продукт (по группе)
-    from src.db.db_manager import is_ship as _is_ship
-
-    return VirtualT2BPC(
-        bp_typeid=info['t2_bp_typeid'],
-        product_typeid=t2_product_typeid,
-        runs=t2_runs,
-        me=t2_me,
-        te=t2_te,
-        expected_cost=expected_cost,
-        success_chance=chance,
-        datacores=info['datacores'],
+    # 6. Pure calculation
+    return compute_virtual_t2_bpc(
+        t1_bp_typeid=t1_bp_typeid,
+        t2_bp_typeid=t2_bp_typeid,
+        t2_product_typeid=t2_product_typeid,
+        base_chance=float(base_chance),
+        skill_bonus=float(skill_bonus),
+        decryptor=decryptor,
+        datacores=datacores,
+        datacore_prices={tid: _price_or_zero(prices, tid) for tid in materials},
+        decryptor_price=decryptor_price,
+        t1_job_cost_per_attempt=t1_job_cost_per_attempt,
+        t2_runs_per_bpc=t2_runs_per_bpc,
     )

@@ -1,368 +1,278 @@
-# OCSD: план рефакторинга
+# OCSD: план и статус рефакторинга
 
-Документ фиксирует переход от текущей схемы (`production_scenarios`, `user_bpc`, `scenario_*`) к новой модели (`blueprint`, `production_plan`, `plan_strategy`, `plan_invention`, `app_settings`). Код не приводится — только последовательность шагов, что меняется и что тестировать.
+Документ фиксирует переход от старой схемы (`production_scenarios`,
+`user_bpc`, `scenario_*`) к новой модели (`blueprint`, `production_plan`,
+`plan_strategy`, `plan_invention`, `app_settings`) — а также текущий статус
+работ, принятые решения и Known Issues.
+
+Обновлён: декабрь 2026 (после закрытия шагов 1–7 + infra).
+
+---
 
 ## 0. Принципы
 
 - Работаем только с нашими БД. SDE читается только на этапе импорта.
 - Без трекинга. Только расчёт: «что получу, если произведу N, и сколько это стоит».
-- Инвент — фиксированный слой для T2 (один на план, не сворачивается, не управляется стратегией).
+- Инвент — параметр плана (`plan_invention`), НЕ узел дерева. Стоимость T2 BPC
+  считается через `calculate_invention_cost`; для дочерних T2-компонентов
+  инвент не строится (они обычные производимые/покупаемые узлы).
 - T2 определяется по наличию инвент-рецепта в `blueprint_products` (activity='invention').
-- T1 BPC всегда в `blueprint`. Если используем T1 BPC — он есть в базе чертежей.
 - Одна версия BPC/BPO/reaction на `(bp_typeid, kind)`.
 - Учитываем `product_quantity` в `jobs_needed`.
-- `facility_tax` / `scc_surcharge` вшиты в стоимость запуска.
-- Стоимость запуска — свойство BPC (для T1/компонентов/reaction). Для T2 — в `plan_invention`.
-- ME/max_runs дочерних узлов — из `blueprint` или дефолт (ME=0, max_runs=1).
-- `quantity` BPC — для будущего расчёта параллельных линий, сейчас не влияет на себестоимость.
-- Overview = агрегация пула (все планы с `is_active=1`).
-
-## 1. Новая схема БД
-
-```sql
--- Справочники (без изменений)
-item_categories, item_groups, items, regions, solar_systems
-
--- SDE-чертежи (без изменений)
-blueprints, blueprint_activities, blueprint_materials, blueprint_products, decryptors
-
--- Пользовательские чертежи (BPC/BPO/reaction)
-blueprint (
-    bp_typeid, kind, me, te, max_runs, source, base_cost,
-    job_cost_per_run,
-    quantity INTEGER NOT NULL DEFAULT 1,
-    PRIMARY KEY (bp_typeid, kind)
-)
--- kind: 'bpo' | 'bpc' | 'reaction'
-
--- Навыки инвента
-invention_skills (
-    t1_bp_typeid PRIMARY KEY,
-    skill_bonus REAL NOT NULL DEFAULT 0.0
-)
-
--- Настройки приложения (одна строка)
-app_settings (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    sales_tax_percent REAL NOT NULL DEFAULT 2.5,
-    broker_fee_percent REAL NOT NULL DEFAULT 3.0
-)
-
--- План
-production_plan (
-    id, label, product_typeid, total_product_qty,
-    blueprint_bp_typeid, blueprint_kind,
-    activity,
-    is_active,
-    created_at
-)
-
--- Стратегия
-plan_strategy (
-    plan_id, typeid, produce_self,
-    PRIMARY KEY (plan_id, typeid)
-)
-
--- Параметры инвента (одна на план, только для T2)
-plan_invention (
-    plan_id PRIMARY KEY,
-    t1_bp_typeid, t1_bpc_runs,
-    t1_invention_job_cost_per_run,
-    t2_manufacturing_job_cost_per_run,
-    datacore_a_typeid, datacore_a_qty,
-    datacore_b_typeid, datacore_b_qty,
-    decryptor_typeid,
-    t2_bp_typeid, t2_product_typeid
-)
-
--- Цены (без изменений)
-price_snapshots
-```
-
-Удаляются: `user_bpc`, `bpc_sources`, `production_scenarios`, `scenario_components`, `scenario_invention`. Поля `status`, `is_invention_scenario`, `base_chance`, `facility_tax_percent`, `scc_surcharge_percent` больше не используются.
-
-## 2. Ключевые формулы (для реализации)
-
-```text
-# jobs_needed
-product_quantity = blueprint_products.quantity
-jobs_needed = ceil(total_product_qty / (bpc_max_runs * product_quantity))
-actual_runs = jobs_needed * bpc_max_runs
-
-# ME (поузлово)
-per_job = ceil(base_qty * (1 - node.me/100) * node.max_runs)   # has_me=1
-per_job = ceil(base_qty * node.max_runs)                        # has_me=0
-
-# cost_jobs
-cost_jobs = sum(node.job_cost_per_run * node.actual_runs)
-# T1/компоненты/reaction: из blueprint.job_cost_per_run
-# T2: из plan_invention.t2_manufacturing_job_cost_per_run
-
-# Инвент — шанс (предварительная формула)
-chance = (base_chance + skill_bonus) * decryptor_mult
-
-# Инвент — expected_cost
-amortization = (blueprint.base_cost / blueprint.max_runs) * t1_bpc_runs
-cost_per_attempt = amortization + t1_invention_job_cost_per_run
-                 + dc_a_cost + dc_b_cost + decryptor_cost
-expected_cost = cost_per_attempt / chance
-
-# Себестоимость и прибыль
-cost_total = cost_materials + cost_bpc + cost_jobs
-revenue_net = revenue_gross * (1 - sales_tax/100 - broker_fee/100)
-profit = revenue_net - cost_total
-margin = profit / revenue_net * 100
-```
-
-## 3. Порядок рефакторинга
-
-Порядок выбран так, чтобы после каждого шага проект оставался запускаемым (или падал предсказуемо), а тесты можно было добавлять постепенно.
-
-### Шаг 1. Схема БД и setup-скрипты
-
-Файлы: `scripts/setup_sql.py`.
-
-Что делаем:
-- Переписать `init_schema()` под новую схему.
-- Добавить `app_settings` с одной строкой (sales_tax=2.5, broker_fee=3.0).
-- Добавить `invention_skills` (пустая, заполняется вручную).
-- Добавить `blueprint` с `kind`, `job_cost_per_run`, `quantity`.
-- Заменить `production_scenarios` на `production_plan`, `scenario_components` на `plan_strategy`, `scenario_invention` на `plan_invention`.
-- Удалить `user_bpc`, `bpc_sources`, `tax_profile` (не создаём).
-- Индексы: под `plan_strategy(typeid)`, `plan_invention(t2_bp_typeid)`, `production_plan(is_active)`, `blueprint(kind)`.
-- `DROP TABLE IF EXISTS` для старых таблиц — на случай, если БД уже существует.
-
-Что тестировать:
-- `python scripts/setup_sql.py` создаёт БД без ошибок.
-- `tests/sql_overview.py` показывает новые таблицы (или расширить его под них).
-- `app_settings` содержит одну строку с ожидаемыми значениями.
-
-### Шаг 2. Слой БД: `db_manager.py`
-
-Файлы: `src/db/db_manager.py`.
-
-Что делаем:
-- Удалить функции `user_bpc`/`bpc_sources` (`create_user_bpc`, `list_user_bpcs`, `get_user_bpcs_for_bp`, `list_user_bpcs_for_bp_with_source`, `find_identical_bpc`, `get_user_bpc_by_label`).
-- Добавить CRUD для `blueprint`: `get_blueprint(bp_typeid, kind)`, `list_blueprints(kind=None)`, `create_blueprint(...)`, `update_blueprint(...)`, `delete_blueprint(...)`.
-- `delete_blueprint` проверяет ссылки: `production_plan.blueprint_bp_typeid` + `blueprint_kind`, `plan_invention.t1_bp_typeid`. Если ссылается — запрет с сообщением.
-- Добавить `get_invention_skills(t1_bp_typeid)` / `set_invention_skills(...)`.
-- Добавить `get_app_settings()` / `update_app_settings(...)`.
-- Переписать `get_blueprint_map_for_products` — теперь должна учитывать и manufacturing, и reaction (для `tree_builder`).
-- Добавить `get_reaction_products_for_materials(mat_ids)` — обратный поиск reaction formula по продукту (аналог `get_blueprint_map_for_products`, но с `activity='reaction'`).
-- `get_products_for_activity` — оставить, но использовать для reaction тоже.
-
-Что тестировать:
-- `get_blueprint`/`create_blueprint`/`update_blueprint`/`delete_blueprint` на тестовых данных.
-- `delete_blueprint` запрещает удаление, если BPC используется в плане.
-- `get_app_settings` возвращает одну строку.
-
-### Шаг 3. Ядро: `invention.py`
-
-Файлы: `src/core/invention.py`.
-
-Что делаем:
-- Убрать `base_chance_override` (больше не нужен).
-- Добавить `skill_bonus` (из `invention_skills` по `t1_bp_typeid`).
-- `chance = (base_chance + skill_bonus) * decryptor_mult`. Формулу вынести в отдельную функцию `compute_invention_chance(...)`.
-- `base_chance` — из `blueprint_products.probability` (наша БД), fallback 0.34 (вынести в константу `DEFAULT_BASE_CHANCE`).
-- `amortization` — из `blueprint.base_cost / blueprint.max_runs * t1_bpc_runs`.
-- `expected_cost = (amortization + t1_invention_job_cost_per_run + dc_a + dc_b + decryptor) / chance`.
-- Убрать мёртвый импорт `is_ship`.
-- `VirtualT2BPC` — оставить, но без `base_chance` (шанс считается снаружи).
-- Заменить `inf` при `chance = 0` на `None` (или явную ошибку), чтобы `profit` не ломался.
-
-Что тестировать:
-- `compute_invention_chance` на известных данных (например, Gila, декриптор, skill_bonus=0.2).
-- `calculate_invention_cost` возвращает `None`, если `chance = 0` (а не `inf`).
-- `expected_cost` сходится с ручным расчётом на тестовом примере.
-
-### Шаг 4. Ядро: `tree_builder.py`
-
-Файлы: `src/core/tree_builder.py`.
-
-Что делаем:
-- `build_production_tree`:
-    - для каждого материала проверять: есть manufacturing-чертёж ИЛИ reaction formula.
-    - если reaction formula и `produce_self=True` — раскрывать как reaction-узел (`activity='reaction'`, `has_me=0`).
-    - для каждого узла с `produce_self=True` и `has_own_bp=True` — брать `me`/`max_runs`/`job_cost_per_run` из `blueprint` (для manufacturing → `kind in ('bpo','bpc')`, для reaction → `kind='reaction'`). Если BPC нет — `me=0`, `max_runs=1`, `job_cost_per_run=0`.
-    - узел несёт `me`, `max_runs`, `job_cost_per_run`, `product_quantity`, `activity`.
-- `apply_scenario`:
-    - `jobs_needed = ceil(total_product_qty / (node.max_runs * node.product_quantity))`.
-    - `per_job = ceil(base * (1 - node.me/100) * node.max_runs)` для `has_me=1`; иначе `ceil(base * node.max_runs)`.
-    - `qty = per_job * jobs_needed`.
-    - `actual_runs = jobs_needed * node.max_runs`.
-- `build_scenario_tree`: принимает `plan_invention` (или `None`). Для T2 строит инвент-слой **один раз** (корень), для дочерних T2-компонентов инвент не строит.
-- `depth_limit` — вынести в константу, проверить на реальных данных (возможно, увеличить).
-
-Что тестировать:
-- Дерево для T1 продукта (без инвента) строится, ME применяется поузлово.
-- Дерево для T2 продукта с инвентом: инвент-слой присутствует, дейтакоры/декриптор/T1 BPC — в дереве.
-- Компонент с reaction formula раскрывается как reaction-узел, `has_me=0`.
-- Компонент без BPC — `me=0`, `max_runs=1`, `job_cost_per_run=0`.
-- `product_quantity > 1` (патроны) — `jobs_needed` считается корректно.
-
-### Шаг 5. Ядро: `profit.py`
-
-Файлы: `src/core/profit.py`.
-
-Что делаем:
-- `_collect_purchased_items` — без изменений (produce=False или нет BPC).
-- `cost_jobs` — сумма по всем производимым узлам: `node.job_cost_per_run * node.actual_runs`. Для T2 — из `plan_invention.t2_manufacturing_job_cost_per_run`.
-- `cost_bpc` — сумма по всем производимым узлам с `blueprint`: `base_cost * jobs_needed` (market/copy). Для инвента (корень T2) — `expected_cost * jobs_needed`.
-- `sales_tax`/`broker_fee` — из `app_settings`, не из сценария.
-- `price_mode` — оставить как есть (default/best/realistic).
-- `ProfitReport` — добавить поля: `bpc_shortage` (если `actual_runs > blueprint.quantity * max_runs`), `is_invention`, `invention_chance`, `invention_cost`.
-- Обработать `expected_cost = None` (если `chance = 0`) — не ломать `profit`, показывать «инвент невозможен».
-
-Что тестировать:
-- `calculate_profit` для T1 продукта (без инвента) — сходится с ручным расчётом.
-- `calculate_profit` для T2 продукта (с инвентом) — `cost_bpc` = `expected_cost * jobs_needed`.
-- `price_mode` default/best/realistic — цены выбираются корректно.
-- `sales_tax`/`broker_fee` — из `app_settings`.
-- `bpc_shortage` — предупреждение, если не хватает BPC.
-
-### Шаг 6. Новый модуль: `aggregate.py`
-
-Файлы: `src/core/aggregate.py` (новый).
-
-Что делаем:
-- `aggregate_active_plans(region_id) -> PoolReport`.
-- Для каждого плана с `is_active=1` — `build_scenario_tree` + `calculate_profit`.
-- Суммировать `profit`, `margin`, `cost_total`.
-- Агрегировать `purchases: {typeid: {qty, total_cost, avg_price}}`.
-- Агрегировать `inventions: {t2_bp_typeid: {attempts, expected_cost, datacores}}`.
-- Агрегировать `jobs: {activity: {runs, cost}}`.
-- `PoolReport` — dataclass.
-
-Что тестировать:
-- Два активных плана → `PoolReport` суммирует цифры.
-- Одинаковый `typeid` в двух планах → агрегируется в одну строку с суммарным `qty`.
-- План с `is_active=0` не попадает в пул.
-
-### Шаг 7. GUI: менеджер BPC (`Blueprints`)
-
-Файлы: `src/gui/pages/blueprints.py` (новый), `src/gui/main_window.py`.
-
-Что делаем:
-- Новый экран `BlueprintsPage`: список `blueprint` (фильтр по `kind`, поиск по имени), кнопки Create/Edit/Delete.
-- Диалог создания/редактирования: `bp_typeid` (QCompleter), `kind`, `me`, `te`, `max_runs`, `source`, `base_cost`, `job_cost_per_run`, `quantity`.
-- При редактировании `bp_typeid`/`kind` — заблокированы (ключ).
-- Удаление — с проверкой ссылок (через `delete_blueprint`).
-- В `main_window.py` заменить заглушку `btn_blueprints` на переход на `BlueprintsPage`.
-
-Что тестировать:
-- Создание BPC/BPO/reaction через диалог.
-- Редактирование `me`/`max_runs`/`quantity`/`job_cost_per_run`.
-- Удаление BPC, не используемого в планах — успешно; используемого — запрет.
-- Поиск/фильтр по `kind`.
-
-### Шаг 8. GUI: редактор плана (`scenario_editor.py`)
-
-Файлы: `src/gui/pages/scenario_editor.py`.
-
-Что делаем:
-- Переименовать `ScenarioEditorPage` → `PlanEditorPage` (или оставить имя, но переписать логику).
-- Добавить поле `total_product_qty` (отдельно от `runs`).
-- При выборе продукта: определить T2 (по наличию инвент-рецепта).
-- Если T2 — показать блок «Инвент»:
-    - T1 BPC (combo из `blueprint` kind='bpc' + кнопка «Создать»);
-    - `t1_invention_job_cost_per_run`;
-    - `t2_manufacturing_job_cost_per_run`;
-    - декриптор (combo из `decryptors` + «без»);
-    - дейтакоры (справочно);
-    - расчётный шанс и `expected_cost` (на лету).
-- Если T1 — блок «Инвент» скрыт.
-- `job_cost_per_run` — из `blueprint` для выбранного BPC (read-only) или из `plan_invention` для T2.
-- `local_strategy` — по-прежнему `{typeid: bool}` (стратегия по пути отложена).
-- Save: создание `production_plan` + `plan_strategy` + `plan_invention` (если T2). Обновление существующего плана — реализовать (сейчас Save работает только на создание).
-- При смене продукта — сбрасывать `current_scenario_id` (сейчас не сбрасывается — баг).
-- `_apply_strategy_visual_state` — обходить **все** `root_node.children`, а не только первый (сейчас баг).
-- Убрать `except Exception: pass` в `_calculate_and_show_economy` — хотя бы логировать.
-
-Что тестировать:
-- Создание плана T1: продукт, `total_qty`, BPC, `job_cost_per_run` — расчёт корректен.
-- Создание плана T2: инвент-блок появляется, `expected_cost` считается, план сохраняется.
-- Обновление существующего плана: изменение `total_qty`/BPC/стратегии — сохраняется.
-- Смена продукта сбрасывает `current_scenario_id`.
-- Стратегия визуально применяется ко всем корневым узлам.
-- Дерево: инвент-слой не сворачивается, T1 BPC сворачивается.
-
-### Шаг 9. GUI: Overview (агрегация пула)
-
-Файлы: `src/gui/pages/overview.py`.
-
-Что делаем:
-- Переписать под `PoolReport` из `aggregate.py`.
-- Секция 1: суммарные цифры (прибыль, маржа, `cost_total`).
-- Секция 2: агрегированные закупки (таблица: item, qty, total cost).
-- Секция 3: агрегированные инвенты (T2 BPC, attempts, datacores).
-- Секция 4: агрегированные запуски (activity, runs, cost).
-- Секция 5: список активных планов (с `is_active`).
-- Кнопка «Обновить» (пересчёт пула).
-- Клик по плану — переход в редактор.
-
-Что тестировать:
-- Пул из двух активных планов: суммарные цифры сходятся.
-- Одинаковый `typeid` в двух планах — агрегируется.
-- Неактивные планы не попадают в пул.
-- Клик по плану открывает редактор.
-
-### Шаг 10. Тесты и данные
-
-Файлы: `tests/sde.py`, `tests/sql_overview.py`, новые тесты.
-
-Что делаем:
-- Обновить `tests/sql_overview.py` под новые таблицы.
-- `tests/sde.py` — оставить (SDE не меняется), но добавить проверку `app_settings` и `blueprint`.
-- Добавить тесты на `tree_builder` (T1, T2, reaction, `product_quantity > 1`).
-- Добавить тесты на `profit` (default/best/realistic, `app_settings`).
-- Добавить тесты на `aggregate` (пул).
-- Добавить тест на `invention` (`chance`, `expected_cost`, `chance=0` → `None`).
-
-Что тестировать:
-- Все тесты проходят на чистой БД.
-- `python tests/sde.py` — без ошибок.
-- `python tests/sql_overview.py` — показывает новые таблицы.
-
-### Шаг 11. Документация
-
-Файлы: `docs/ocsd.md`, `docs/refactoring.md`.
-
-Что делаем:
-- Обновить `docs/ocsd.md` под новую схему и формулы.
-- Отметить отложенные пункты (время, ISK/hour, параллельные линии, стратегия по пути, `realistic` с объёмом, история цен).
-- `docs/refactoring.md` — оставить как историю рефакторинга.
-
-## 4. Что отложено (зафиксировано)
-
-1. Время производства, TE, ISK/hour, параллельные линии. `blueprint.quantity` уже готов.
-2. Предупреждения о конкуренции за параллельные линии (когда появится время).
-3. Стратегия по пути (path-based).
-4. `realistic` с учётом объёма стакана.
-5. История цен (append-only + latest view).
-6. Формула шанса инвента — предварительная, отредактируем при отладке.
-7. `depth_limit = 6` — проверить на реальных данных, возможно увеличить.
-8. Реакции в Overview (агрегация reaction-запусков) — после того, как реакции появятся в дереве.
-
-## 5. Риски и заметки
-
-- **Миграция не нужна** — данные можно потерять, схема создаётся с нуля.
-- **`product_quantity > 1`** (патроны/заряды) — критично для корректности `jobs_needed`; покрыть тестами.
-- **`chance = 0`** — вернуть `None`, не `inf`, чтобы не ломать `profit`.
-- **`delete_blueprint`** — обязательно проверять ссылки, иначе планы «повиснут».
-- **`total_product_qty` vs `runs`** — в GUI это разные поля; не путать.
-- **`_apply_strategy_visual_state`** — обходить все корневые узлы.
-- **`current_scenario_id`** — сбрасывать при смене продукта.
-- **`except Exception: pass`** — убрать или логировать.
-
-## 6. Критерии готовности
-
-- `python scripts/setup_sql.py` создаёт новую схему.
-- `python scripts/setup_staticdata.py` и `setup_marketdata.py` работают без изменений.
-- `python main.py` запускает GUI.
-- Overview показывает агрегацию пула.
-- Менеджер BPC позволяет создавать/редактировать/удалять BPC/BPO/reaction.
-- Редактор плана создаёт и обновляет планы T1 и T2.
-- Дерево корректно строит инвент-слой для T2 и reaction-узлы.
-- Тесты `tree_builder`, `profit`, `invention`, `aggregate` проходят.
-- `docs/ocsd.md` обновлён.
+- ME/max_runs/job_cost_per_run дочерних узлов — из записи `blueprint` (kind='bpc')
+  или дефолты (me=0, max_runs=1, job_cost=0).
+- `quantity` BPC — для будущего расчёта параллельных линий; сейчас влияет только
+  на `bpc_shortage` (capacity = quantity × max_runs), не на себестоимость.
+- Налоги (sales tax / broker fee) — глобально из `app_settings` (дефолт 2.5 / 3.0).
+- Семантика `is_active` у плана: **«план включён в пул»** — активных может быть много
+  (пул = «завод»). Legacy-функция `set_active_plan` (единоличная) будет удалена
+  на GUI-шаге.
+- Логи ядра — на английском (GUI позже переводим на английский тоже).
+- Ядро (core/db) не знает о GUI: логирование через стандартный `logging`
+  (логгеры `ocsd.core.*`), отладочная панель — лишь один из handler'ов.
+
+---
+
+## 1. Текущая схема БД (кратко)
+
+Справочники: `item_categories`, `item_groups`, `items`, `regions`, `solar_systems`.
+SDE: `blueprints`, `blueprint_activities` (activity TEXT: manufacturing/copying/
+invention/reaction), `blueprint_materials`, `blueprint_products` (probability там же).
+Служебное: `decryptors` (8 декрипторов зашиты в setup_sql), `price_snapshots`.
+
+Пользовательское:
+- `blueprint` (PK: bp_typeid + kind ∈ bpo/bpc/reaction): me, te, max_runs, source,
+  base_cost, job_cost_per_run, quantity — пользовательские параметры чертежа;
+- `invention_skills` (t1_bp_typeid → skill_bonus) — заполняется вручную;
+- `app_settings` (одна строка id=1: sales_tax_percent, broker_fee_percent);
+- `production_plan` (label UNIQUE, product_typeid, total_product_qty,
+  blueprint_bp_typeid + blueprint_kind, activity ∈ manufacturing/reaction,
+  is_active — «в пуле»);
+- `plan_strategy` (plan_id, typeid, produce_self);
+- `plan_invention` (1:1 с планом: t1_bp_typeid, t1_bpc_runs, job costs,
+  datacores a/b, decryptor_typeid, t2_bp_typeid, t2_product_typeid).
+
+Удалены (данные терялись осознанно, миграция не нужна):
+`user_bpc`, `bpc_sources`, `production_scenarios`, `scenario_components`,
+`scenario_invention`.
+
+---
+
+## 2. Статус шагов
+
+### ✅ Шаг 1. Схема БД (`scripts/setup_sql.py`)
+Переписан: новые таблицы + индексы; старые — DROP IF EXISTS. `decryptors`
+и справочники/SDE-таблицы без изменений. Проверено тестами + прогоном
+setup_staticdata/setup_marketdata.
+
+### ✅ Шаг 2. `db_manager.py` (v6)
+- CRUD `blueprint` (+ `job_cost_per_run` в upsert/update);
+- `delete_blueprint` с проверкой ссылок (`find_blueprint_references`: планы +
+  инвенты; `force=True` обходит);
+- `get_reaction_products_for_materials(material_typeids)` — обратный поиск
+  реакций, ПРОИЗВОДЯЩИХ переданные материалы (важно: направление — по
+  `blueprint_products.product_typeid`, а не материалов!);
+- пул: `set_plan_active(plan_id, active)`, `get_pool_plans()`;
+  legacy `set_active_plan` (единоличный) помечен, удалить на GUI-шаге;
+- совместимый слой старых user_bpc-имён поверх `blueprint` (id BPC = bp_typeid);
+- `PRAGMA foreign_keys = ON` + commit в контекст-менеджере `get_connection`;
+- `__getattr__`-страховка для старых импортов.
+
+### ✅ Шаг 3. `src/core/invention.py`
+- Чистые функции: `compute_invention_chance`, `compute_virtual_t2_bpc`;
+- Шанс — аддитивная формула (предварительная, правим при отладке):
+  `chance = clamp((base + skill_bonus) * dec_mult, 0, 1)`;
+- chance ≤ 0 → ValueError (message на английском);
+- `calculate_invention_cost` — тонкая обёртка: SDE-параметры, skill_bonus из
+  `invention_skills`, дейтакоры из `blueprint_materials(invention)`, цены bulk;
+- `VirtualT2BPC`: runs/me/te (базовые 2/4 — уточнить при отладке),
+  expected_cost (за BPC) + expected_cost_per_run;
+- Кэш декрипторов `lru_cache`.
+
+### ✅ Шаг 4. `src/core/tree_builder.py` (переход на per-node модель)
+- Каждый производимый узел берёт свои me/max_runs/job_cost из `blueprint`
+  (bpc), pq/has_me из SDE;
+- Формулы: per_job ребёнка = ceil(base × (1 − parent.me/100) × parent.max_runs);
+  jobs узла = ceil(qty / (max_runs × product_quantity)); корень вне дерева:
+  jobs_root = ceil(total / (root_runs × root_pq));
+- Реакции: материал без mfg-BP + reaction-рецепт → узел activity='reaction',
+  дети — сырьё рецепта (leaves, без глубокой рекурсии); сырьё масштабируется
+  на фактический выход (fix partial-output scaling, см. Known Issues #3);
+- Цены в узлах: buy_price = max_buy_price×qty (закупка ордером),
+  sell_price = min_sell_price×qty, produce_price = сырьевая себестоимость
+  (рекурсивно, нормализация на pq, ME не учитывает — display-значение);
+- `apply_scenario` (legacy, глобальная семантика) сохранён для совместимости;
+- Логирование: tree build start / node / mfg|reaction node / tree built.
+
+### ✅ Шаг 5 + 5b. `src/core/profit.py` (v3+)
+- Сигнатура `calculate_profit` и поля `ProfitReport` обратно совместимы
+  (GUI на них завязан); scenario_id = id плана;
+- Параметры BPC из записи `blueprint`; explicit args переопределяют план;
+- Taxes из `app_settings`; cost_jobs = корень (job_cost×actual_runs) +
+  поузловые (node.job_cost_per_run × node.actual_runs);
+- jobs_root учитывает product_quantity;
+- `bpc_shortage` = actual_runs_root − capacity(quantity×max_runs); WARNING в лог;
+- Инвент: `calculate_invention_cost`; ошибка (шанс ≤ 0) → `invention_error`,
+  расчёт не падает; `invention_attempts` = ceil(total / virtual_bpc.runs);
+- `_collect_purchased_items`: reaction-узел НЕ покупается (produce=True,
+  has_own_bp=False, activity='reaction'), покупается его сырьё;
+- Логирование: report #N (растущий счётчик) со всеми промежуточными числами,
+  DONE-строка со сводкой; WARNING на missing prices / shortage / invention fail.
+
+### ✅ Шаг 6. `src/core/aggregate.py` (новый)
+- `aggregate_active_plans(region_id) -> PoolReport`: все планы is_active=1;
+  суммы profit/revenue_net/cost_total; margin выводится из сумм;
+  purchases {typeid: qty/total_cost/avg_price};
+  inventions {t2_bp_typeid: attempts/expected_cost/datacores};
+  jobs {activity: runs/cost} (корень + производимые узлы); reports per plan.
+- По overview-отображению (Шаг 9) ещё не использовался.
+
+### ✅ Шаг 7. `src/core/blueprints.py` (новый)
+Тонкий сервисный слой для GUI: list/create/update/delete пользовательских
+чертежей (+ детали имени продукта), delete с проверкой ссылок; создание плана;
+`create_t2_plan_with_invention` (план + block inventa одним вызовом);
+pool-переключатели; удаление плана.
+
+### 🔄 Шаг 8. GUI PlanEditor — ИНФРАСТРУКТУРА готова, экран не начат
+Готово:
+- Отладочная панель: `src/gui/debug_console.py` (DebugConsole + QtLogHandler +
+  setup_core_logging/install_debug_logging), встроенa в `main_window.py`
+  (низ окна, свёрнута, уровень DEBUG); core логирует через logging — панель
+  показывает. Тесты `tests/test_debug_console.py`;
+- Все ядра залогированы (tree/profit/invention), report #N для корреляции.
+
+Не сделано (основное тело Шага 8):
+- PlanEditor вместо ScenarioEditorPage: список планов, создание T1/T2 плана
+  (T2 через create_t2_plan_with_invention), редактирование, пул-переключатель
+  (set_plan_active), блок инвента (T1 BPC combo из list_blueprints('bpc') с
+  фильтром по инвент-рецепту на этот T2, job costs, decryptor combo,
+  дейтакоры справочно, шанс/expected_cost на лету);
+- `update_production_plan(plan_id, **fields)` в db_manager — НЕ реализована,
+  нужна для Save=обновление;
+- Total_product_qty отдельным полем формы (сейчас в редакторе total=1);
+- Фиксы known bugs: сброс current_scenario_id при смене продукта;
+  _apply_strategy_visual_state обход всех корневых узлов;
+  убрать except Exception: pass → log.exception;
+- Удалить совместимый слой «сценарии» (bpc_management transitional) после
+  перехода GUI; удалить legacy set_active_plan.
+
+### ⏳ Шаг 9. Overview → PoolReport
+Заменить «сценарии по продуктам» на пул: aggregate_active_plans → карточки
+продуктов + общая секция (purchases/inventions/jobs). Данные есть — рендер нет.
+
+### ⏳ Шаг 10. Тесты и данные
+pytest покрывает core (~83 теста). Осталось: GUI smoke (вручную), прогон
+marketdata по всем регионам при необходимости.
+
+### ⏳ Шаг 11. Документация
+Этот файл — черновик; финализировать после Шага 8–9 (API-справка модулей,
+формулы в актуальной редакции).
+
+---
+
+## 3. Формулы (актуальная редакция)
+
+Шанс инвента (аддитивная, preliminary):
+chance = clamp(base_chance + skill_bonus, 0, 1) × decryptor_multiplier
+(база: blueprint_products.probability invention-строки T1 BPC)
+
+Ожидаемая стоимость T2 BPC:
+attempt_cost = t1_job_cost + Σ(dc_price × dc_qty) + decryptor_price
+expected_cost = attempt_cost / chance
+attempts = ceil(total_product_qty / t2_bpc_runs)
+cost_bpc(plan) = expected_cost × attempts
+
+Джобы:
+jobs_root = ceil(total_product_qty / (root_max_runs × root_product_quantity))
+jobs_node = ceil(qty_node / (node_max_runs × node_product_quantity))
+actual_runs = jobs × max_runs
+cost_jobs = Σ node.job_cost_per_run × node.actual_runs (+ корень)
+
+Реакция (per-unit масштабирование сырья):
+raw_per_unit = recipe_raw_base / reaction_pq
+raw_need_exact = raw_per_unit × qty
+raw_per_job = ceil(raw_need_exact / jobs)
+
+Материалы (profit default): закупка по max_buy_price; продажа продукта —
+по min_sell_price; revenue_net = gross × (1 − sales_tax − broker_fee)/100.
+
+Себестоимость производства в дереве (display):
+unit_cost(leaf) = max_buy_price
+unit_cost(produced) = Σ(unit_cost(child) × child.quantity_per_run) / pq
+produce_price = unit_cost × qty   (ME не учитывается)
+
+---
+
+## 4. Известные решения и компромиссы
+
+1. Инвент — параметр плана, не узел дерева (детализация для Overview есть:
+   chance/attempts/expected_cost + агрегация datacores в PoolInvention).
+   Возможное дополнение (не сделано): разбивка attempt_cost на компоненты
+   (амортизация/dc/decryptor) в ProfitReport.
+2. ME корня пока приходит из формы редактора (глобальное поле), а не из
+   записи BPC — перейти на BPC-параметры на Шаге 8.
+3. Реакции не рекурсятся вглубь (сырьё реакций — листья). Осознанно.
+4. Skipped: `cost_bpc` компонентов с платным base_cost не суммируется
+   (по умолчанию считаем только корневой BPC). Сквозная структура заходов
+   обсуждалась; флаг included признан костылём — вернуться к дизайну позже
+   (идея: политика в app_settings / типизация затрат, без булевых флагов).
+5. Совместимый слой «сценарии» (bpc_management) живёт до Шага 8 и потом удаляется.
+6. Метки BPC синтетические (`BP <typeid> (ME x, runs y)`) — колонку label
+   вернуть на GUI-шаге.
+7. Статусы планов удалены из схемы (status всегда 'planned' в compat-слое);
+   если понадобятся — вернём колонку на GUI-шаге.
+
+---
+
+## 5. Known Issues / грабли (важно!)
+
+1. **Направление get_reaction_products_for_materials**: ищем реакции,
+   ПРОИЗВОДЯЩИЕ материал (по product_typeid), а не использующие его как сырьё.
+   Возвращает по строке на каждую пару «сырьё-продукт».
+2. **_collect_purchased_items**: reaction-узлы (produce=True, has_own_bp=False)
+   НЕ должны попадать в закупку — иначе двойной учёт (был баг: +754k ISK
+   ложной себестоимости на Gila).
+3. **Partial output reactions**: ceil(jobs) может дать выход больше нужного;
+   сырьё масштабируется через raw_per_unit × qty (дробные расхода типа Oxy
+   округляются вверх до целых штук — это физично, не баг).
+4. **produce_price для реакции**: использовать quantity_per_run детей в
+   нормализации через pq (formula в §3); старая版本 давала вдвое большие числа.
+5. **assert → ValueError**: в apply_scenario и build_scenario_tree (assert
+   отключается под python -O).
+6. **Commit в get_connection**: пишущие операции коммитятся в контекст-
+   менеджере; не добавлять явные commit без нужды (идемпотентно, но лишнее).
+7. **upsert_blueprint затирает поля дефолтами**: при повторном upsert
+   необязательные параметры (base_cost!) надо передавать явно — был баг со
+   стиранием цены BPC при Save сценария (исправлено в create_scenario).
+8. **Логирование**: ошибки/сообщения в core — English (тесты ловят "chance"
+   в invention_error.lower()).
+9. **Tkinter/Qt в тестах**: test_debug_console требует QApplication fixture.
+
+---
+
+## 6. Тесты
+
+`python -m pytest tests/ -v` — expect all green (~83+).
+Файлы: test_db_manager, test_db_manager_step2, test_invention, test_profit,
+test_tree_builder, test_tree_builder_nodes, test_aggregate, test_blueprints,
+test_debug_console.
+
+Ручная проверка GUI: main.py → отладочная панель («Показать ▲», уровень
+DEBUG) → создать план → в логе цепочка tree build → report #N → DONE.
+Кидаем логи разработчику для сверки арифметики по тегу report #N.
+
+---
+
+## 7. Roadmap (следующие шаги, по порядку)
+
+1. Верификация ядра на живых данных через отладочную панель (пользователь
+   создаёт планы T1/T2, присылает логи — сверка арифметики). ← ТЕКУЩИЙ ЭТАП
+2. db_manager: update_production_plan (+ тесты).
+3. План-скелет GUI: список планов + создание T1-плана + экономика
+   (минимальный рабочий цикл на новой схеме).
+4. Полный PlanEditor: T2-блокinventа, обновление плана, total_product_qty,
+   фиксы known bugs, пул-переключатель.
+5. Overview → PoolReport (рендер aggregate_active_plans).
+6. Экран Blueprints (bpsm.*) + возврат label для BPC.
+7. Чистка: compat-слой bpc_management, legacy set_active_plan, console_ui.
+8. Документация финальная (§3 формулы + API-справка).

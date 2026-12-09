@@ -2,6 +2,16 @@ from PySide6.QtCore import Qt, QAbstractItemModel, QModelIndex
 from typing import List, Dict, Any, Optional
 
 
+def _format_isd(value: Any) -> str:
+    """Форматирует цену для отображения: '1,234,567'. Пусто — для None/отсутствия."""
+    if value is None:
+        return ""
+    try:
+        return f"{float(value):,.0f}"
+    except (TypeError, ValueError):
+        return ""
+
+
 class TreeNode:
     """Вспомогательный класс для хранения данных узла в модели."""
     def __init__(self, data: Dict[str, Any], parent: Optional['TreeNode'] = None):
@@ -93,6 +103,15 @@ class ProductionTreeModel(QAbstractItemModel):
                 return node.data.get("name", "Unknown")
             elif col == 1:
                 return node.data.get("qty", 0)
+            elif col == 2:
+                # Buy price: стоимость закупки количества (min_sell × qty)
+                return _format_isd(node.data.get("buy_price"))
+            elif col == 3:
+                # Sell price: выручка при продаже количества (max_buy × qty)
+                return _format_isd(node.data.get("sell_price"))
+            elif col == 4:
+                # Produce price: себестоимость производства количества сырьём
+                return _format_isd(node.data.get("produce_price"))
             return ""
 
         if role == Qt.TextAlignmentRole:
