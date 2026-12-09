@@ -12,13 +12,15 @@ def init_schema() -> None:
 
     print("🗑️ Очистка и пересоздание всех таблиц...")
     tables_to_drop = [
-        # Старые пользовательские таблицы (удаляются по плану рефакторинга)
+        # Пользовательские таблицы
         "plan_invention",
         "plan_strategy",
         "production_plan",
         "invention_skills",
+        "production_job_costs",
         "blueprint",
         "app_settings",
+        # Старые таблицы удалённой схемы (на случай surviving БД)
         "scenario_components",
         "scenario_invention",
         "production_scenarios",
@@ -42,7 +44,7 @@ def init_schema() -> None:
         cur.execute(f"DROP TABLE IF EXISTS {table}")
 
     # ==========================================
-    # Справочники (без изменений)
+    # Справочники
     # ==========================================
 
     cur.execute("""
@@ -90,7 +92,7 @@ def init_schema() -> None:
     """)
 
     # ==========================================
-    # SDE-чертежи (без изменений)
+    # SDE-чертежи
     # ==========================================
 
     cur.execute("""
@@ -176,9 +178,25 @@ def init_schema() -> None:
             max_runs INTEGER NOT NULL DEFAULT 1 CHECK (max_runs >= 1),
             source TEXT,
             base_cost REAL NOT NULL DEFAULT 0,
-            job_cost_per_run REAL NOT NULL DEFAULT 0,
             quantity INTEGER NOT NULL DEFAULT 1 CHECK (quantity >= 1),
             PRIMARY KEY (bp_typeid, kind)
+        )
+    """)
+
+    # ==========================================
+    # Стоимость запуска работ.
+    # Job cost - свойство РАБОТЫ по производству предмета (рецепта),
+    # а не копии чертежа и не плана. Ключ локации заложен на будущее
+    # (SCC / facility tax: разные цены для разных систем/регионов);
+    # сегодня UI работает только с location_key = 'default'.
+    # ==========================================
+
+    cur.execute("""
+        CREATE TABLE production_job_costs (
+            product_typeid INTEGER NOT NULL,
+            location_key TEXT NOT NULL DEFAULT 'default',
+            job_cost_per_run REAL NOT NULL DEFAULT 0,
+            PRIMARY KEY (product_typeid, location_key)
         )
     """)
 
@@ -218,7 +236,7 @@ def init_schema() -> None:
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             label TEXT NOT NULL UNIQUE,
             product_typeid INTEGER NOT NULL,
-            total_product_qty INTEGER NOT NULL CHECK (total_product_qty > 0),
+            run_count INTEGER NOT NULL DEFAULT 1 CHECK (run_count >= 1),
             blueprint_bp_typeid INTEGER NOT NULL,
             blueprint_kind TEXT NOT NULL CHECK (blueprint_kind IN ('bpo', 'bpc', 'reaction')),
             activity TEXT NOT NULL CHECK (activity IN ('manufacturing', 'reaction')),
@@ -242,7 +260,7 @@ def init_schema() -> None:
     """)
 
     # ==========================================
-    # Параметры инвента (одна на план, только для T2)
+    # Параметры инвеента (одна на план, только для T2)
     # ==========================================
 
     cur.execute("""
@@ -264,7 +282,7 @@ def init_schema() -> None:
     """)
 
     # ==========================================
-    # Цены (без изменений)
+    # Цены
     # ==========================================
 
     cur.execute("""
@@ -303,7 +321,7 @@ def init_schema() -> None:
     # Цены
     cur.execute("CREATE INDEX IF NOT EXISTS idx_price_typeid ON price_snapshots(typeid, region_id)")
 
-    # Новые индексы (по плану Шага 1)
+    # Планы и пользовательские чертежи
     cur.execute("CREATE INDEX IF NOT EXISTS idx_blueprint_kind ON blueprint(kind)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_plan_strategy_typeid ON plan_strategy(typeid)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_plan_invention_t2bp ON plan_invention(t2_bp_typeid)")

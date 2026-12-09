@@ -118,8 +118,8 @@ def test_effective_blueprint(db):
 
 def test_plan_lifecycle_and_cascade(db):
     plan_id = dbm.create_production_plan(
-        label="Тест", product_typeid=888, blueprint_bp_typeid=777,
-        blueprint_kind="bpc", activity="manufacturing", total_product_qty=100,
+        label="Тест", product_typeid=888, run_count=2,
+        blueprint_bp_typeid=777, blueprint_kind="bpc", activity="manufacturing",
     )
     assert plan_id == 1
 
@@ -144,8 +144,8 @@ def test_plan_lifecycle_and_cascade(db):
     dbm.set_active_plan(plan_id)
     assert dbm.get_active_plan()["id"] == plan_id
     plan_id2 = dbm.create_production_plan(
-        label="Тест2", product_typeid=999, blueprint_bp_typeid=1,
-        blueprint_kind="bpo", activity="reaction", total_product_qty=10,
+        label="Тест2", product_typeid=999, run_count=1,
+        blueprint_bp_typeid=1, blueprint_kind="bpo", activity="reaction",
     )
     dbm.set_active_plan(plan_id2)
     assert dbm.get_active_plan()["id"] == plan_id2
@@ -160,9 +160,9 @@ def test_plan_lifecycle_and_cascade(db):
 
 def test_plan_validation(db):
     with pytest.raises(ValueError):
-        dbm.create_production_plan("x", 1, 1, "bpc", "invention", 10)  # активность не допускается
+        dbm.create_production_plan("x", 1, 1, 1, "bpc", "invention")  # активность не допускается
     with pytest.raises(ValueError):
-        dbm.create_production_plan("x", 1, 1, "bpc", "manufacturing", 0)
+        dbm.create_production_plan("x", 1, 0, 1, "bpc", "manufacturing")  # run_count < 1
 
 
 # ==========================================
@@ -170,15 +170,17 @@ def test_plan_validation(db):
 # ==========================================
 
 def test_legacy_user_bpc_crud(db):
-    """create_user_bpc / list_user_bpcs_for_bp_with_source / get_user_bpc_by_label."""
+    """create_user_bpc / list_user_bpcs_for_bp_with_source / get_user_bpc_by_label.
+    NOTE: job cost is NOT part of the BPC copy anymore - it is an item job
+    property stored in production_job_costs (tested separately)."""
     # создание: возвращает id = bp_typeid
     new_id = dbm.create_user_bpc(
-        bp_typeid=777, label="Мой BPC", me=7, te=1, max_runs=25,
-        is_t2=False, source_type="market", base_cost=123.0, job_cost_per_run=10.0,
+        bp_typeid=777, label=" whatever ", me=7, te=1, max_runs=25,
+        is_t2=False, source_type="market", base_cost=123.0,
     )
     assert new_id == 777
 
-    # список в старом формате
+    # список в старом формате; метка формируется из данных чертежа
     bpcs = dbm.list_user_bpcs_for_bp_with_source(777)
     assert len(bpcs) == 1
     b = bpcs[0]
@@ -190,10 +192,13 @@ def test_legacy_user_bpc_crud(db):
     assert b['te_current'] == 1
     assert b['source_type'] == "market"
     assert b['base_cost'] == 123.0
-    assert b['job_cost_per_run'] == 10.0
     assert b['quantity'] == 1  # дефолт
+    # имя-метка: "BPC Unknown (777) (...)" - предмета 777 в items нет в этом тесте,
+    # проверяем только формат-структуру
+    assert b['label'].startswith("BPC ")
+    assert "(Runs: 25, ME: 7, TE: 1)" in b['label']
 
-    # get_user_bpc_by_label: ищет по синтетической метке
+    # get_user_bpc_by_label: поиск по сформированной метке
     found = dbm.get_user_bpc_by_label(777, b['label'])
     assert found is not None
     assert found['id'] == 777

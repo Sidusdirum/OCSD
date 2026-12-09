@@ -60,8 +60,7 @@ def _seed_two_level(db):
 def test_per_node_me_from_own_bpc(db):
     _seed_two_level(db)
     # user BPC for the component: ME=20, runs=10
-    dbm.upsert_blueprint(500, "bpc", me=20, max_runs=10,
-                         job_cost_per_run=77.0)
+    dbm.upsert_blueprint(500, "bpc", me=20, max_runs=10)
 
     # root: total=20, runs=20, me=0; root pq=20 -> jobs_root=1
     tree = build_scenario_tree(bp_typeid=600, total_product_qty=20,
@@ -75,11 +74,12 @@ def test_per_node_me_from_own_bpc(db):
     # comp's OWN params from its BPC entry
     assert comp["me"] == 20
     assert comp["max_runs"] == 10
-    assert comp["job_cost_per_run"] == pytest.approx(77.0)
     assert comp["product_quantity"] == 10
     # jobs_comp = ceil(200 / (10*10)) = 2, actual_runs = 20
     assert comp["jobs_needed"] == 2
     assert comp["actual_runs"] == 20
+    # job cost is no longer a node property (it lives in production_job_costs)
+    assert "job_cost_per_run" not in comp
 
     # raw under comp: per_job = ceil(5 * (1-20/100) * 10) = 40 (comp ME!)
     # qty = 40 * jobs_comp(2) = 80
@@ -89,14 +89,13 @@ def test_per_node_me_from_own_bpc(db):
 
 
 def test_no_bpc_entry_defaults(db):
-    """Without a user BPC entry: me=0, max_runs=1, job_cost=0."""
+    """Without a user BPC entry: me=0, max_runs=1."""
     _seed_two_level(db)
     tree = build_scenario_tree(bp_typeid=600, total_product_qty=20,
                                me=0, bpc_max_runs=20)
     comp = tree[0]
     assert comp["me"] == 0
     assert comp["max_runs"] == 1
-    assert comp["job_cost_per_run"] == pytest.approx(0.0)
     # jobs_comp = ceil(200 / (1*10)) = 20
     assert comp["jobs_needed"] == 20
     raw = comp["children"][0]

@@ -1,8 +1,7 @@
 """
 blueprints.py — Step 7: user blueprints & plans manager.
 
-A thin service layer over db_manager for the GUI (Step 8+) and the
-Blueprints screen:
+A thin service layer over db_manager for the GUI:
 
 - User blueprints (table `blueprint`, kind bpo/bpc/reaction):
   list / get / create / update / delete (delete checks references in
@@ -11,6 +10,13 @@ Blueprints screen:
   optional invention block (plan_invention) for T2 products;
 - Pool membership: set_plan_active / get_pool_plans (is_active = "plan
   is in the production pool", many plans may be active).
+
+Cost model:
+- BPC copy params (me, te, max_runs, base_cost) belong to the blueprint
+  entry;
+- job cost is NOT part of the blueprint copy: it is a property of the
+  job producing an item (production_job_costs table, db_manager
+  get_job_cost/set_job_cost).
 
 All business rules (validation, reference checks) live in db_manager;
 this module adds convenient composition for the UI layer.
@@ -52,7 +58,7 @@ def list_user_blueprints(
     with_details: add product info (name, typeid) via SDE.
     """
     if kind is not None and kind not in VALID_BLUEPRINT_KINDS:
-        raise ValueError(f"Недопустимый kind: {kind}. Ожидается одно из {VALID_BLUEPRINT_KINDS}")
+        raise ValueError(f"Invalid kind: {kind}. Expected one of {VALID_BLUEPRINT_KINDS}")
 
     rows = list_blueprints(kind)
     if not with_details:
@@ -78,10 +84,13 @@ def create_user_blueprint(
         max_runs: int = 1,
         source: Optional[str] = None,
         base_cost: float = 0.0,
-        job_cost_per_run: float = 0.0,
         quantity: int = 1,
 ) -> None:
-    """Creates (or updates) a user blueprint entry. Raises ValueError on bad input."""
+    """Creates (or updates) a user blueprint entry. Raises ValueError on bad input.
+
+    Note: job cost is not a parameter here - it is an item job property
+    (see production_job_costs / db_manager.set_job_cost).
+    """
     upsert_blueprint(
         bp_typeid=bp_typeid,
         kind=kind,
@@ -90,24 +99,18 @@ def create_user_blueprint(
         max_runs=max_runs,
         source=source,
         base_cost=base_cost,
-        job_cost_per_run=job_cost_per_run,
         quantity=quantity,
     )
 
 
 def update_user_blueprint(bp_typeid: int, kind: str, **fields: Any) -> bool:
-    """
-    Partial update of a user blueprint entry.
-    Allowed fields are validated in db_manager.update_blueprint_fields.
-    """
+    """Partial update of a user blueprint entry (allowed fields validated in db_manager)."""
     return update_blueprint_fields(bp_typeid, kind, **fields)
 
 
 def delete_user_blueprint(bp_typeid: int, kind: str, force: bool = False) -> bool:
-    """
-    Deletes a user blueprint. Raises ValueError if the blueprint is
-    referenced by plans/inventions (unless force=True).
-    """
+    """Deletes a user blueprint. Raises ValueError if referenced by plans/inventions
+    (unless force=True)."""
     return delete_blueprint(bp_typeid, kind, force=force)
 
 
@@ -123,19 +126,19 @@ def blueprint_references(bp_typeid: int, kind: str) -> Dict[str, List[int]]:
 def create_plan(
         label: str,
         product_typeid: int,
+        run_count: int,
         blueprint_bp_typeid: int,
         blueprint_kind: str,
         activity: str,
-        total_product_qty: int,
 ) -> int:
     """Creates a production plan; returns its id."""
     return create_production_plan(
         label=label,
         product_typeid=product_typeid,
+        run_count=run_count,
         blueprint_bp_typeid=blueprint_bp_typeid,
         blueprint_kind=blueprint_kind,
         activity=activity,
-        total_product_qty=total_product_qty,
     )
 
 
@@ -143,26 +146,19 @@ def create_t2_plan_with_invention(
         label: str,
         t2_product_typeid: int,
         t2_bp_typeid: int,
-        total_product_qty: int,
+        run_count: int,
         invention_params: Dict[str, Any],
         activate: bool = True,
 ) -> int:
-    """
-    Convenience: creates a T2 manufacturing plan together with its
-    invention block (plan_invention) in one call.
-    invention_params keys: t1_bp_typeid, t1_bpc_runs,
-        t1_invention_job_cost_per_run, t2_manufacturing_job_cost_per_run,
-        datacore_a_typeid, datacore_a_qty, datacore_b_typeid, datacore_b_qty,
-        decryptor_typeid (optional), t2_bp_typeid, t2_product_typeid.
-    Returns the new plan id.
-    """
+    """Convenience: creates a T2 manufacturing plan together with its
+    invention block (plan_invention) in one call. Returns the plan id."""
     plan_id = create_production_plan(
         label=label,
         product_typeid=t2_product_typeid,
+        run_count=run_count,
         blueprint_bp_typeid=t2_bp_typeid,
         blueprint_kind="bpc",
         activity="manufacturing",
-        total_product_qty=total_product_qty,
     )
     save_plan_invention(plan_id, invention_params)
     if activate:

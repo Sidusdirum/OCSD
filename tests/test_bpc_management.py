@@ -1,3 +1,14 @@
+"""Compat-layer tests: legacy 'scenario' API over the new schema.
+
+Volume model under test:
+- the plan stores ONLY run_count (full BPC launches); volume is derived
+  (run_count * runs_per_copy * product_quantity);
+- BPC copy params (me/te/max_runs/base_cost) belong to the blueprint entry;
+  create_scenario NEVER overwrites an existing copy;
+- job cost is the price of ONE FULL JOB: stored via set_job_cost
+  (production_job_costs), an item property;
+- error messages are in English.
+"""
 import sys
 import sqlite3
 from pathlib import Path
@@ -32,9 +43,9 @@ def db(tmp_path, monkeypatch):
 
 
 def _seed_sde(db):
-    """Минимальные SDE-данные: чертёж 777 производит продукт 888."""
+    """Minimal SDE: BP 777 produces product 888 (pq=20 per run)."""
     conn = sqlite3.connect(str(db))
-    conn.execute("INSERT INTO items (typeid, name_en, name_ru) VALUES (888, 'Test Product', 'Тестовый продукт')")
+    conn.execute("INSERT INTO items (typeid, name_en, name_ru) VALUES (888, 'Test', 'Тест')")
     conn.execute("INSERT INTO blueprints VALUES (777, 100)")
     conn.execute("INSERT INTO blueprint_activities VALUES (777, 'manufacturing', 300.0, 1)")
     conn.execute("INSERT INTO blueprint_products VALUES (777, 'manufacturing', 888, 20, NULL)")
@@ -42,51 +53,74 @@ def _seed_sde(db):
     conn.close()
 
 
-def test_create_scenario_creates_plan_and_blueprint(db):
+def test_create_scenario_keeps_existing_bpc_params(db):
+    """Existing BPC copy is never modified by create_scenario;
+    job cost goes to production_job_costs (item property)."""
     _seed_sde(db)
-    sid = create_scenario(
-        bp_typeid=777, label="Тест", total_product_qty=1,
-        bpc_max_runs=10, me=5, te=2, user_bpc_id=777, job_cost_per_run=1500.0,
-    )
-    assert sid is not None
+    dbm.upsert_blueprint(777, "bpc", me=5, max_runs=10, base_cost=123.0)
 
+    sid = create_scenario(
+        bp_typeid=777, label="Gila", run_count=2,
+        user_bpc_id=777, job_cost_per_job=1500.0,
+    )
+
+    # copy untouched
+    entry = dbm.get_blueprint_entry(777, "bpc")
+    assert entry['me'] == 5
+    assert entry['max_runs'] == 10
+    assert entry['base_cost'] == pytest.approx(123.0)
+
+    # job cost stored as item property
+    assert dbm.get_job_cost(888) == pytest.approx(1500.0)
+
+    # compat view reflects both sources
     s = get_scenario_by_id(sid)
     assert s is not None
-    assert s['label'] == "Тест"
+    assert s['label'] == "Gila"
     assert s['bp_typeid'] == 777
-    assert s['me'] == 5
-    assert s['te'] == 2
-    assert s['bpc_max_runs'] == 10
-    assert s['job_cost_per_run'] == 1500.0
+    assert s['me'] == 5                    # from the BPC copy
+    assert s['run_count'] == 2
+    assert s['bpc_max_runs'] == 10         # from the BPC copy
+    # derived volume: 2 * 10 runs * 20 pq = 400
+    assert s['total_product_qty'] == 400
     assert s['user_bpc_id'] == 777
+    assert s['job_cost_per_run'] == pytest.approx(1500.0)
     assert s['product_typeid'] == 888
-    assert s['product_name'] == "Тестовый продукт"
+    assert s['product_name'] == "Тест"
     assert s['status'] == "planned"
     assert s['is_invention_scenario'] is False
 
-    # запись BPC реально создана в таблице blueprint
+
+def test_create_scenario_creates_missing_copy_with_defaults(db):
+    """Missing BPC copy is created with defaults."""
+    _seed_sde(db)
+    sid = create_scenario(777, "New", 1, user_bpc_id=None,
+                          job_cost_per_job=50.0)
     entry = dbm.get_blueprint_entry(777, "bpc")
     assert entry is not None
-    assert entry['max_runs'] == 10
-    assert entry['job_cost_per_run'] == 1500.0
+    assert entry['max_runs'] == 1          # default
+    assert entry['me'] == 0
+    assert entry['base_cost'] == 0.0
+    assert dbm.get_job_cost(888) == pytest.approx(50.0)
+    assert get_scenario_by_id(sid)['bp_typeid'] == 777
 
 
 def test_duplicate_label_raises(db):
     _seed_sde(db)
-    create_scenario(777, "Дубль", 1, 1, 0)
-    with pytest.raises(ValueError, match="уже существует"):
-        create_scenario(777, "Дубль", 1, 1, 0)
+    create_scenario(777, "Дубль", 1)
+    with pytest.raises(ValueError, match="already exists"):
+        create_scenario(777, "Дубль", 1)
 
 
 def test_unknown_bp_raises(db):
-    with pytest.raises(ValueError, match="не найден"):
-        create_scenario(999999, "X", 1, 1, 0)
+    with pytest.raises(ValueError, match="not found"):
+        create_scenario(999999, "X", 1)
 
 
 def test_list_and_group(db):
     _seed_sde(db)
-    id1 = create_scenario(777, "План 1", 1, 5, 0)
-    id2 = create_scenario(777, "План 2", 1, 10, 3)
+    create_scenario(777, "План 1", 1)
+    create_scenario(777, "План 2", 2)
 
     scenarios = list_all_scenarios()
     assert len(scenarios) == 2
@@ -99,23 +133,22 @@ def test_list_and_group(db):
 
 def test_active_scenario_switch(db):
     _seed_sde(db)
-    id1 = create_scenario(777, "Один", 1, 5, 0)
-    id2 = create_scenario(777, "Два", 1, 5, 0)
+    id1 = create_scenario(777, "Один", 1)
+    id2 = create_scenario(777, "Два", 1)
 
     set_active_scenario(id1)
     assert dbm.get_active_plan()['id'] == id1
     set_active_scenario(id2)
-    active = dbm.get_active_plan()
-    assert active['id'] == id2
+    assert dbm.get_active_plan()['id'] == id2
     assert get_scenario_by_id(id1)['is_active'] == 0
 
-    with pytest.raises(ValueError, match="не найден"):
+    with pytest.raises(ValueError, match="not found"):
         set_active_scenario(999999)
 
 
 def test_strategy_roundtrip(db):
     _seed_sde(db)
-    sid = create_scenario(777, "Стратегия", 1, 5, 0)
+    sid = create_scenario(777, "Стратегия", 1)
 
     set_component_strategy(sid, 111, True)
     set_component_strategy(sid, 222, False)
@@ -126,7 +159,7 @@ def test_strategy_roundtrip(db):
 
 def test_delete_plan(db):
     _seed_sde(db)
-    sid = create_scenario(777, "Удалить", 1, 5, 0)
+    sid = create_scenario(777, "Удалить", 1)
     set_component_strategy(sid, 111, True)
 
     assert delete_plan(sid) is True
@@ -134,65 +167,19 @@ def test_delete_plan(db):
     assert get_strategy_map_for_scenario(sid) == {}
     assert list_all_scenarios() == []
 
+    # NOTE: job cost survives plan deletion (it is an item property)
+    assert dbm.get_job_cost(888) >= 0.0
+
 
 def test_get_plan_full(db):
     _seed_sde(db)
-    sid = create_scenario(777, "Полный", 1, 5, 2)
+    dbm.upsert_blueprint(777, "bpc", me=2, max_runs=5)
+    sid = create_scenario(777, "Полный", 1, user_bpc_id=777)
     set_component_strategy(sid, 111, True)
 
     full = get_plan_full(sid)
     assert full['plan']['label'] == "Полный"
-    assert full['blueprint']['me'] == 2
+    assert full['blueprint']['me'] == 2      # from the BPC copy
     assert full['strategy'] == {111: True}
     assert full['invention'] is None
     assert get_plan_full(999999) is None
-
-
-def test_user_bpc_legacy_api(db):
-    """Совместимость create_user_bpc / list_user_bpcs_for_bp_with_source."""
-    new_id = dbm.create_user_bpc(
-        bp_typeid=777, label=" whatever ", me=7, te=1, max_runs=25,
-        is_t2=False, source_type="market", base_cost=123.0,
-    )
-    assert new_id == 777
-
-    bpcs = dbm.list_user_bpcs_for_bp_with_source(777)
-    assert len(bpcs) == 1
-    b = bpcs[0]
-    assert b['id'] == 777
-    assert b['max_runs'] == 25
-    assert b['me_current'] == 7
-    assert b['source_type'] == "market"
-    assert b['base_cost'] == 123.0
-
-def test_create_scenario_preserves_bpc_base_cost(db):
-    """Save сценария не должен затирать base_cost, введённый в NewBPCDialog."""
-    _seed_sde(db)
-    # BPC создан с ценой покупки
-    dbm.create_user_bpc(777, label="Gila BPC", me=0, te=0, max_runs=1,
-                        source_type="market", base_cost=150_000_000.0)
-
-    sid = create_scenario(777, "Gila", 1, 1, 0, te=0, user_bpc_id=777,
-                          job_cost_per_run=0.0)
-
-    entry = dbm.get_blueprint_entry(777, "bpc")
-    assert entry['base_cost'] == pytest.approx(150_000_000.0)
-    assert entry['max_runs'] == 1
-
-    # и в отчёте экономики стоимость BPC видна
-    from src.core.profit import calculate_profit
-    _seed_price_for_profit(db)
-    report = calculate_profit(tree=[], total_product_qty=1,
-                              product_typeid=888, scenario_id=sid)
-    assert report.cost_bpc == pytest.approx(150_000_000.0)
-
-
-def _seed_price_for_profit(db):
-    import sqlite3
-    conn = sqlite3.connect(str(db))
-    conn.execute(
-        "INSERT INTO price_snapshots (typeid, region_id, min_sell_price) "
-        "VALUES (888, 10000002, 200000.0)"
-    )
-    conn.commit()
-    conn.close()

@@ -2,9 +2,9 @@
 tree_builder.py — Step 4: per-node production tree.
 
 Model (top-down):
-  - Each produced node takes its own params (me, max_runs, job_cost_per_run)
-    from the user 'blueprint' entry (kind='bpc'); defaults: me=0, max_runs=1,
-    job_cost_per_run=0. product_quantity and has_me come from SDE.
+  - Each produced node takes its own params (me, max_runs) from the user
+    'blueprint' entry (kind='bpc'); defaults: me=0, max_runs=1.
+    product_quantity and has_me come from SDE.
   - Child consumption uses the PARENT's me/max_runs (parent ME reduces the
     parent's per-run material usage):
         per_job = ceil(base * (1 - parent.me/100) * parent.max_runs)
@@ -13,13 +13,15 @@ Model (top-down):
   - The root product is NOT a node; root jobs:
         ceil(total_product_qty / (root_max_runs * root_product_quantity))
     Root me/max_runs come from caller (editor form; transitional).
+  - Job COSTS are not stored on nodes or blueprints: they are a property of
+    the produced item (production_job_costs table, keyed by product +
+    location). profit.py resolves them via get_job_cost(node.product_typeid).
   - Reactions: a material without a manufacturing blueprint but with a
     reaction recipe becomes an activity='reaction' node (has_me=0);
     its children are the recipe's raw materials (purchased). Reaction raw
     materials are SCALED to the actual output: one pass yields r_pq units
-    but ceil-rounding may require fewer, so raw = ceil(raw_base * scale)
-    with scale = qty / (jobs * r_pq). No deep recursion into reactions
-    (raw materials are leaves).
+    but ceil-rounding may require fewer, so raw = ceil(raw_base_per_unit * qty / jobs).
+    No deep recursion into reactions (raw materials are leaves).
   - apply_scenario() below is LEGACY (global ME/runs for all nodes),
     kept for backward compatibility; new code uses build_scenario_tree().
 """
@@ -99,8 +101,8 @@ def apply_scenario(
 def _node_bp_params(child_bp_typeid: int) -> Dict[str, Any]:
     """
     Own parameters of a node's blueprint:
-    me / max_runs / job_cost_per_run from the user 'blueprint' entry (bpc),
-    product_quantity / has_me from SDE. Defaults when no entry: 0 / 1 / 0.
+    me / max_runs from the user 'blueprint' entry (bpc);
+    product_quantity / has_me from SDE. Defaults when no entry: 0 / 1.
     """
     entry = get_blueprint_entry(child_bp_typeid, "bpc")
     sde = get_blueprint_row(child_bp_typeid, ACTIVITY_MANUFACTURING)
@@ -111,14 +113,12 @@ def _node_bp_params(child_bp_typeid: int) -> Dict[str, Any]:
     if entry:
         me = entry['me']
         max_runs = entry['max_runs']
-        job_cost = entry['job_cost_per_run']
     else:
-        me, max_runs, job_cost = 0, 1, 0.0
+        me, max_runs = 0, 1
 
     return {
         "me": me,
         "max_runs": max_runs,
-        "job_cost_per_run": job_cost,
         "product_quantity": product_quantity,
         "has_me": has_me,
     }
@@ -180,7 +180,6 @@ def _build_nodes(
             "qty": qty,
             "me": 0,
             "max_runs": 1,
-            "job_cost_per_run": 0.0,
             "product_quantity": 1,
             "jobs_needed": 0,
             "actual_runs": 0,
@@ -196,7 +195,6 @@ def _build_nodes(
             node.update({
                 "me": params['me'],
                 "max_runs": params['max_runs'],
-                "job_cost_per_run": params['job_cost_per_run'],
                 "product_quantity": pq,
                 "jobs_needed": jobs_node,
                 "actual_runs": actual_runs,
@@ -285,7 +283,6 @@ def _build_nodes(
                                 "qty": raw_per_job * jobs_node,
                                 "me": 0,
                                 "max_runs": 1,
-                                "job_cost_per_run": 0.0,
                                 "product_quantity": 1,
                                 "jobs_needed": 0,
                                 "actual_runs": 0,
@@ -327,14 +324,19 @@ def build_scenario_tree(
         strategy_map: Optional[Dict[int, bool]] = None,
         depth_limit: int = 6,
         region_id: int = DEFAULT_REGION_ID,
+        jobs_root_override: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """
     Builds the full scenario tree with per-node parameters and prices.
 
-    Root (product) is not a node: root jobs =
+    Root (product) is not a node. Jobs of the root:
+      - if jobs_root_override is given (plan's run_count): exactly that
+        many jobs - the BPC is always run fully, no ceil-splitting;
+      - otherwise derived from volume:
         ceil(total_product_qty / (bpc_max_runs * root_product_quantity)).
     Root me / bpc_max_runs come from the caller (editor form — transitional).
     """
+
     if not 0 <= me <= 20:
         raise ValueError(f"ME out of range: {me}")
     if bpc_max_runs < 1:
@@ -346,7 +348,12 @@ def build_scenario_tree(
     root_pq = (root_sde['product_quantity'] or 1) if root_sde else 1
     root_has_me = (root_sde['has_me'] if root_sde and root_sde['has_me'] is not None else 1)
 
-    jobs_root = math.ceil(total_product_qty / (bpc_max_runs * root_pq))
+    if jobs_root_override is not None:
+        # Explicit run count from the plan: the BPC is always run fully
+        jobs_root = max(1, int(jobs_root_override))
+    else:
+        jobs_root = math.ceil(total_product_qty / (bpc_max_runs * root_pq))
+
     ctx = {
         "me": me,
         "max_runs": bpc_max_runs,

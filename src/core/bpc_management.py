@@ -1,27 +1,24 @@
 """
-bpc_management.py — Шаг 4 рефакторинга.
+bpc_management.py — transitional layer (to be removed on the GUI step).
 
-Содержит два слоя:
+Contains two layers:
 
-1. Нативный API (новая схема): тонкие обёртки над db_manager для работы
-   с планами производства (production_plan + blueprint + plan_strategy +
-   plan_invention). Используется будущим GUI напрямую.
+1. Native plans API: thin wrappers over db_manager for production plans
+   (production_plan + blueprint + plan_strategy + plan_invention).
 
-2. Совместимый слой «сценарий» (ПЕРЕХОДНЫЙ): старые имена и сигнатуры
-   (create_scenario, get_scenario_by_id, list_all_scenarios,
-   group_scenarios_by_product, set_component_strategy и т.д.) отображаются
-   на новую схему, чтобы существующий GUI (scenario_editor, overview,
-   new_bpc) работал без переписывания. Слой будет удалён на GUI-шаге,
-   когда экраны перейдут на нативный API.
+2. Compatibility "scenario" layer: legacy names/signatures mapped onto the
+   new schema so the transitional GUI keeps working. Removed once the GUI
+   moves to the native API.
 
-Семантические отличия старой и новой схем (важно):
-- user_bpc заменён таблицей blueprint (PK: bp_typeid + kind);
-  «id BPC» в совместимом слое = bp_typeid.
-- ME/TE/runs/job_cost живут в записи blueprint, а не в сценарии:
-  два плана на одном BPC делят его ME/TE (последний записавший побеждает).
-- base_cost (цена покупки BPC) хранится на записи blueprint и НЕ редактируется
-  в форме сценария — create_scenario сохраняет его без изменений.
-- поле status удалено из схемы; совместимый слой всегда возвращает "planned".
+Volume and cost model:
+- a plan stores ONLY run_count (how many times the BPC is launched fully);
+  produced volume is derived: run_count * runs_per_copy * product_quantity;
+- BPC copy params (me, te, max_runs, base_cost) belong to the 'blueprint'
+  entry and are entered once in NewBPCDialog; create_scenario NEVER
+  overwrites an existing copy;
+- job cost is the price of ONE FULL JOB, stored in production_job_costs
+  as an item property (set_job_cost);
+- plan status tracking was removed; compat layer always returns "planned".
 """
 import sqlite3
 from typing import List, Dict, Any, Optional
@@ -31,6 +28,8 @@ from src.db.db_manager import (
     get_blueprint_entry,
     get_item_name,
     upsert_blueprint,
+    set_job_cost,
+    get_job_cost,
     create_production_plan,
     get_production_plan,
     get_active_plan,
@@ -42,28 +41,28 @@ from src.db.db_manager import (
     get_plan_invention,
 )
 
-# Отслеживание статусов удалено из схемы; константа сохранена для импортов.
+# Status tracking was removed from the schema; kept for imports.
 VALID_STATUSES = ("planned",)
 
 
 # ==========================================
-# 1. Нативный API планов
+# 1. Native plans API
 # ==========================================
 
 def delete_plan(plan_id: int) -> bool:
-    """Удаляет план (стратегию и инвент — каскадно)."""
+    """Deletes a plan (strategy and invention cascade)."""
     return delete_production_plan(plan_id)
 
 
 def set_active_plan_id(plan_id: int) -> None:
-    """Делает план активным."""
+    """Makes a plan the single active one (LEGACY; use set_plan_active)."""
     set_active_plan(plan_id)
 
 
 def get_plan_full(plan_id: int) -> Optional[Dict[str, Any]]:
     """
-    Полный снимок плана: {plan, blueprint, strategy, invention}.
-    Единая точка чтения для GUI-шага и расчётов.
+    Full plan snapshot: {plan, blueprint, strategy, invention}.
+    Single read point for the GUI step and calculations.
     """
     plan = get_production_plan(plan_id)
     if not plan:
@@ -77,63 +76,76 @@ def get_plan_full(plan_id: int) -> Optional[Dict[str, Any]]:
 
 
 # ==========================================
-# 2. Совместимый слой: сценарии → планы
+# 2. Compatibility layer: scenarios -> plans
 # ==========================================
 
 def create_scenario(
-        bp_typeid: int, label: str, total_product_qty: int, bpc_max_runs: int,
-        me: int, te: int = 0, user_bpc_id: Optional[int] = None,
-        job_cost_per_run: float = 0.0, is_invention_scenario: bool = False,
+        bp_typeid: int, label: str, run_count: int,
+        user_bpc_id: Optional[int] = None,
+        job_cost_per_job: float = 0.0,
 ) -> int:
     """
-    Создаёт план производства (совместимость со старым create_scenario).
-    Возвращает id плана.
+    Creates a production plan (compat with legacy create_scenario).
+    Returns the plan id.
+
+    Volume model:
+      - run_count is the PRIMARY input: how many times the BPC is run
+        fully (all its runs per job); total volume is derived by consumers
+        (run_count * runs_per_copy * product_quantity);
+      - job cost is the price of ONE FULL JOB, stored in
+        production_job_costs as an item property;
+      - BPC copy params (me/te/max_runs/base_cost) belong to the blueprint
+        entry and are never overwritten here (a copy is created only when
+        missing).
     """
     bp_row = get_blueprint_row(bp_typeid)
     if not bp_row:
-        raise ValueError(f"Чертеж {bp_typeid} не найден в SDE (manufacturing).")
+        raise ValueError(f"Blueprint {bp_typeid} not found in SDE (manufacturing).")
 
     product_typeid = bp_row['product_typeid']
 
-    # Запись пользовательского BPC в таблице blueprint.
-    # base_cost (цена покупки BPC) хранится на записи blueprint и не
-    # редактируется в форме сценария — сохраняем существующее значение,
-    # чтобы Save не затирал стоимость, введённую в диалоге NewBPCDialog.
+    # BPC copy: create only when missing; never touch existing params.
     bpc_bp_typeid = user_bpc_id if user_bpc_id else bp_typeid
-    existing = get_blueprint_entry(bpc_bp_typeid, "bpc")
-    base_cost = existing['base_cost'] if existing else 0.0
+    if get_blueprint_entry(bpc_bp_typeid, "bpc") is None:
+        upsert_blueprint(
+            bp_typeid=bpc_bp_typeid,
+            kind="bpc",
+        )
 
-    upsert_blueprint(
-        bp_typeid=bpc_bp_typeid,
-        kind="bpc",
-        me=me,
-        te=te,
-        max_runs=bpc_max_runs,
-        base_cost=base_cost,
-        job_cost_per_run=job_cost_per_run,
-    )
+    # Job cost: property of the item's job (one full job = one BPC launch).
+    set_job_cost(product_typeid, job_cost_per_job)
 
     try:
         return create_production_plan(
             label=label,
             product_typeid=product_typeid,
+            run_count=run_count,
             blueprint_bp_typeid=bpc_bp_typeid,
             blueprint_kind="bpc",
             activity="manufacturing",
-            total_product_qty=total_product_qty,
         )
     except sqlite3.IntegrityError:
-        raise ValueError(f"Сценарий с именем '{label}' для этого чертежа уже существует.")
+        raise ValueError(f"A scenario named '{label}' already exists for this blueprint.")
+
+
+def _derive_volume(plan: Dict[str, Any]) -> int:
+    """Derived produced volume: run_count * runs_per_copy * product_quantity."""
+    bp_entry = get_blueprint_entry(plan['blueprint_bp_typeid'], plan['blueprint_kind']) or {}
+    runs_per_copy = bp_entry.get('max_runs', 1) or 1
+    sde = get_blueprint_row(plan['blueprint_bp_typeid'], plan['activity'])
+    pq = (sde['product_quantity'] or 1) if sde else 1
+    return (plan.get('run_count', 1) or 1) * runs_per_copy * pq
 
 
 def get_scenario_by_id(scenario_id: int) -> Optional[Dict[str, Any]]:
-    """Полные данные «сценария» (плана) в старом формате. None, если не найден."""
+    """Full legacy-format scenario (plan) data. None if not found."""
     plan = get_production_plan(scenario_id)
     if not plan:
         return None
 
     bp_entry = get_blueprint_entry(plan['blueprint_bp_typeid'], plan['blueprint_kind']) or {}
     invention = get_plan_invention(scenario_id)
+    runs_per_copy = bp_entry.get('max_runs', 1) or 1
 
     return {
         'id': plan['id'],
@@ -141,13 +153,15 @@ def get_scenario_by_id(scenario_id: int) -> Optional[Dict[str, Any]]:
         'bp_typeid': plan['blueprint_bp_typeid'],
         'me': bp_entry.get('me', 0),
         'te': bp_entry.get('te', 0),
-        'total_product_qty': plan['total_product_qty'],
-        'bpc_max_runs': bp_entry.get('max_runs', 1),
+        'run_count': plan.get('run_count', 1),
+        'total_product_qty': _derive_volume(plan),  # derived, not stored
+        'bpc_max_runs': runs_per_copy,
         'user_bpc_id': plan['blueprint_bp_typeid'],
-        'job_cost_per_run': bp_entry.get('job_cost_per_run', 0.0),
+        # job cost now lives in production_job_costs (item property)
+        'job_cost_per_run': get_job_cost(plan['product_typeid']),
         'is_invention_scenario': invention is not None,
         'is_active': plan['is_active'],
-        'status': 'planned',  # статусы удалены из схемы
+        'status': 'planned',  # statuses removed from the schema
         'product_typeid': plan['product_typeid'],
         'product_name': get_item_name(plan['product_typeid']),
         'activity': plan['activity'],
@@ -155,7 +169,7 @@ def get_scenario_by_id(scenario_id: int) -> Optional[Dict[str, Any]]:
 
 
 def list_all_scenarios() -> List[Dict[str, Any]]:
-    """Все планы в старом формате (для overview)."""
+    """All plans in legacy format (for overview)."""
     result = []
     for plan in list_plans():
         scen = get_scenario_by_id(plan['id'])
@@ -165,7 +179,7 @@ def list_all_scenarios() -> List[Dict[str, Any]]:
 
 
 def group_scenarios_by_product() -> Dict[int, List[Dict[str, Any]]]:
-    """Группировка на лету: {product_typeid: [scenarios]}."""
+    """On-the-fly grouping: {product_typeid: [scenarios]}."""
     result: Dict[int, List[Dict[str, Any]]] = {}
     for s in list_all_scenarios():
         pid = s.get('product_typeid')
@@ -176,36 +190,30 @@ def group_scenarios_by_product() -> Dict[int, List[Dict[str, Any]]]:
 
 
 def set_active_scenario(scenario_id: int) -> None:
-    """
-    Делает сценарий активным. Отличие от старого: в новой схеме активен
-    один план глобально (не в пределах bp_typeid).
-    """
+    """Makes a scenario active (LEGACY single-active semantics)."""
     if not get_production_plan(scenario_id):
-        raise ValueError(f"Сценарий #{scenario_id} не найден")
+        raise ValueError(f"Scenario #{scenario_id} not found")
     set_active_plan(scenario_id)
 
 
 def set_scenario_status(scenario_id: int, status: str) -> None:
-    """
-    No-op: отслеживание статусов удалено из новой схемы.
-    Если статусы понадобятся — вернём колонку и реализуем на GUI-шаге.
-    """
+    """No-op: status tracking was removed from the schema."""
     if status not in VALID_STATUSES:
-        raise ValueError(f"Неверный статус: {status}. Допустимо: {VALID_STATUSES}")
+        raise ValueError(f"Invalid status: {status}. Allowed: {VALID_STATUSES}")
 
 
 def set_component_strategy(scenario_id: int, typeid: int, produce_self: bool) -> None:
-    """Стратегия плана: производить компонент самому или покупать."""
+    """Plan strategy: produce the component ourselves or buy it."""
     set_plan_strategy(scenario_id, typeid, produce_self)
 
 
 def get_strategy_map_for_scenario(scenario_id: int) -> Dict[int, bool]:
-    """{typeid: produce_self} для сценария."""
+    """{typeid: produce_self} for a scenario."""
     return get_plan_strategy(scenario_id)
 
 
 def collect_all_component_ids(tree: List[Dict[str, Any]]) -> List[int]:
-    """Чистая функция: собирает typeid узлов дерева (без root). Не зависит от БД."""
+    """Pure function: collects node typeids of the tree (without root)."""
     ids: List[int] = []
     for node in tree:
         if node.get("is_root"):
@@ -218,7 +226,7 @@ def collect_all_component_ids(tree: List[Dict[str, Any]]) -> List[int]:
 
 
 # ==========================================
-# 3. Консольный ввод (без изменений — чистые функции)
+# 3. Console input helpers (unchanged - pure functions)
 # ==========================================
 
 def _input_int(prompt: str, min_val: int, max_val: Optional[int] = None) -> int:
@@ -226,13 +234,13 @@ def _input_int(prompt: str, min_val: int, max_val: Optional[int] = None) -> int:
         try:
             value = int(input(prompt).strip())
         except ValueError:
-            print("❌ Введите целое число.")
+            print("❌ Enter an integer.")
             continue
         if value < min_val:
-            print(f"❌ Значение должно быть >= {min_val}.")
+            print(f"❌ Value must be >= {min_val}.")
             continue
         if max_val is not None and value > max_val:
-            print(f"❌ Значение должно быть <= {max_val}.")
+            print(f"❌ Value must be <= {max_val}.")
             continue
         return value
 
@@ -242,30 +250,30 @@ def _input_float(prompt: str, min_val: float = 0.0) -> float:
         try:
             value = float(input(prompt).strip())
         except ValueError:
-            print("❌ Введите число.")
+            print("❌ Enter a number.")
             continue
         if value < min_val:
-            print(f"❌ Значение должно быть >= {min_val}.")
+            print(f"❌ Value must be >= {min_val}.")
             continue
         return value
 
 
 # ==========================================
-# 4. Интерактивные сценарии (переписываются позже)
+# 4. Interactive scenarios (rewritten later)
 # ==========================================
 
 def _choose_or_create_bpc(bp_typeid: int, scenario_label: str):
     raise NotImplementedError(
-        "_choose_or_create_bpc() будет переписан на новой таблице blueprint "
-        "на GUI-шаге рефакторинга (сейчас BPC создаётся диалогом NewBPCDialog)."
+        "_choose_or_create_bpc() will be rewritten on the new blueprint "
+        "table during the GUI step (BPCs are created via NewBPCDialog now)."
     )
 
 
 def _create_invention_scenario(bp_typeid: int, t2_product_typeid: int,
                                label: str, total_qty: int):
     raise NotImplementedError(
-        "_create_invention_scenario() будет переписан на plan_invention "
-        "на GUI-шаге рефакторинга."
+        "_create_invention_scenario() will be rewritten on plan_invention "
+        "during the GUI step."
     )
 
 
@@ -276,6 +284,6 @@ def create_new_scenario_interactive(
         max_production_limit: Optional[int] = None,
 ):
     raise NotImplementedError(
-        "create_new_scenario_interactive() будет переписан на схеме "
-        "production_plan на GUI-шаге рефакторинга."
+        "create_new_scenario_interactive() will be rewritten on the "
+        "production_plan schema during the GUI step."
     )

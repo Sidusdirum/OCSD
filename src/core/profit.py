@@ -1,24 +1,22 @@
 """
-profit.py — Step 5b/6: production plan economics (per-node model).
+profit.py — Step 5c: production plan economics (per-node model).
 
-Changes vs Step 5 (v1):
-- cost_jobs is per-node: root job cost + sum over produced nodes of
-  node.job_cost_per_run * node.actual_runs (fields come from tree_builder
-  per-node model; legacy trees without these fields contribute 0);
-- jobs_needed accounts for product_quantity:
-      jobs = ceil(total_product_qty / (max_runs * product_quantity))
-  root pq is derived from the plan's blueprint (SDE) or passed explicitly;
-- bpc_shortage: actual root runs exceeding what the BPC can produce
-  (quantity * max_runs);
-- invention failure (ValueError from calculate_invention_cost, e.g. zero
-  chance) is captured into report.invention_error instead of crashing;
-- (v3) invention_attempts: number of invention attempts (T2 BPCs needed);
-- (v3) _collect_purchased_items: reaction nodes (produce=True,
-  has_own_bp=False, activity='reaction') are NOT purchased; their raw
-  children are.
+Key changes (job-cost rework):
+- job cost is NO LONGER a property of the blueprint copy or the plan. It is
+  a property of the JOB that produces an item: production_job_costs table,
+  keyed by (product_typeid, location_key='default'). Resolved via
+  db_manager.get_job_cost();
+- the explicit job_cost_per_run argument remains as a live-calc override for
+  the ROOT operation only (GUI editor edits it before Save); component job
+  costs always come from the DB;
+- cost_jobs = root(job_cost × actual_runs) + Σ produced nodes
+  (get_job_cost(node product) × node.actual_runs);
+- carried over from earlier steps: per-node jobs (product_quantity aware),
+  bpc_shortage, invention error handling, invention_attempts, reaction nodes
+  are not purchased (their raw materials are), taxes from app_settings.
 
 Public API (calculate_profit signature, ProfitReport/PurchasedItem fields)
-is backward compatible; only new optional parameter and new report fields.
+is backward compatible.
 """
 import itertools
 import logging
@@ -33,6 +31,7 @@ from src.db.db_manager import (
     get_blueprint_row,
     get_plan_invention,
     get_app_settings,
+    get_job_cost,
 )
 from src.db.market import get_prices_bulk, DEFAULT_REGION_ID
 from src.core.invention import VirtualT2BPC, calculate_invention_cost
@@ -85,10 +84,8 @@ class ProfitReport:
     is_invention: bool = False
     invention_cost: float = 0.0
     invention_chance: Optional[float] = None
-    # New in Step 5b:
     invention_error: Optional[str] = None   # e.g. zero chance / calc failure
     bpc_shortage: int = 0                   # root runs beyond BPC capacity
-    # New in v3 (Step 6):
     invention_attempts: int = 0             # T2 BPCs (invention attempts) needed
 
 
@@ -148,7 +145,7 @@ def _price_used(p: Optional[Dict[str, Any]], price_mode: str, side: str) -> Opti
 
 
 # ==========================================
-# Step 5b helpers
+# Helpers (Step 5b/5c)
 # ==========================================
 
 def _derive_root_product_quantity(
@@ -168,11 +165,12 @@ def _derive_root_product_quantity(
     return 1
 
 
-def _node_job_costs(tree: List[Dict[str, Any]]) -> float:
+def _calc_node_job_costs(tree: List[Dict[str, Any]]) -> float:
     """
-    Sum of job costs over produced nodes (per-node model from tree_builder):
-        node.job_cost_per_run * node.actual_runs
-    Nodes without these fields (legacy trees) contribute 0.
+    Sum of job costs over produced nodes with own blueprint.
+    Job cost = production_job_costs for the node's PRODUCT (not the blueprint
+    copy): get_job_cost(node typeid) × node.actual_runs.
+    Legacy trees without usable data contribute 0.
     """
     total = 0.0
 
@@ -180,15 +178,18 @@ def _node_job_costs(tree: List[Dict[str, Any]]) -> float:
         nonlocal total
         for n in nodes:
             if n.get("produce") and n.get("has_own_bp"):
-                job_cost = n.get("job_cost_per_run") or 0.0
+                product_tid = n.get("typeid")  # the item this node produces
                 runs = n.get("actual_runs") or 0
-                cost = job_cost * runs
-                if cost > 0:
-                    log.debug(
-                        "node job: bp=%s (%s) job_cost=%s runs=%s -> %.2f",
-                        n.get("typeid"), n.get("name"), job_cost, runs, cost,
-                    )
-                total += cost
+                if product_tid is not None and runs:
+                    unit = get_job_cost(product_tid)
+                    jobs = n.get("jobs_needed") or 0
+                    cost = unit * jobs
+                    if cost > 0:
+                        log.debug(
+                            "node job: product=%s (%s) job_cost=%s runs=%s -> %.2f",
+                            product_tid, n.get("name"), unit, runs, cost,
+                        )
+                    total += cost
             walk(n.get("children", []))
 
     walk(tree)
@@ -207,7 +208,7 @@ def calculate_profit(
         region_id: int = DEFAULT_REGION_ID,
         price_mode: str = "default",
         # --- Live-calc parameters (override the plan) ---
-        job_cost_per_run: Optional[float] = None,
+        job_cost_per_job: Optional[float] = None,  # override for ROOT job cost
         user_bpc_id: Optional[int] = None,
         bpc_max_runs: Optional[int] = None,
         is_invention_scenario: Optional[bool] = None,
@@ -217,6 +218,8 @@ def calculate_profit(
     Calculates plan economics (former scenario economics).
     - scenario_id (plan id): BPC params and invention flag come from the DB,
       overridable by explicit arguments.
+    - job_cost_per_run overrides ONLY the root operation cost (live editing
+      in the GUI before Save); component costs come from production_job_costs.
     - scenario_id=None: uses the passed arguments (or defaults).
     """
     report_id = next(_REPORT_SEQ)
@@ -241,14 +244,11 @@ def calculate_profit(
 
     # 3. Resolve parameters (explicit args > plan > defaults)
     if blueprint_entry:
-        eff_job_cost = job_cost_per_run if job_cost_per_run is not None \
-            else blueprint_entry.get('job_cost_per_run', 0.0)
         eff_bpc_runs = bpc_max_runs if bpc_max_runs is not None \
             else blueprint_entry.get('max_runs', 1)
         eff_bpc_id = user_bpc_id if user_bpc_id is not None \
             else plan['blueprint_bp_typeid']
     else:
-        eff_job_cost = job_cost_per_run if job_cost_per_run is not None else 0.0
         eff_bpc_runs = bpc_max_runs if bpc_max_runs is not None else 1
         eff_bpc_id = user_bpc_id
 
@@ -258,32 +258,46 @@ def calculate_profit(
     else:
         eff_is_invention = invention_params is not None
 
+    # 3.5 Root job cost: explicit override (live calc) > DB (property of job)
+    if job_cost_per_job is not None:
+        eff_root_job_cost = float(job_cost_per_job)
+        log.debug(
+            "report #%s root job cost OVERRIDDEN: %.2f",
+            report_id, eff_root_job_cost,
+        )
+    else:
+        eff_root_job_cost = get_job_cost(product_typeid)
+
     log.debug(
-        "report #%s params: bpc=%s runs=%s job_cost=%s taxes=%.2f%%/%.2f%% "
-        "invention=%s plan=%s",
-        report_id, eff_bpc_id, eff_bpc_runs, eff_job_cost,
+        "report #%s params: bpc=%s runs=%s root_job_cost=%s "
+        "taxes=%.2f%%/%.2f%% invention=%s plan=%s",
+        report_id, eff_bpc_id, eff_bpc_runs, eff_root_job_cost,
         sales_tax * 100, broker_fee * 100, eff_is_invention,
         f"#{scenario_id} '{plan['label']}'" if plan else None,
         )
 
-    # 4. Root jobs (Step 5b: product_quantity aware)
+    # 4. Root jobs. Primary source: run_count from the plan (the BPC is
+    # always run fully, no ceil-splitting). For live calculations without
+    # a saved plan we fall back to ceil(total / (runs_per_copy * pq)).
     root_pq = _derive_root_product_quantity(plan, root_product_quantity)
-    if eff_bpc_runs > 0:
+    if plan is not None and plan.get('run_count'):
+        jobs_root = int(plan['run_count'])
+    elif eff_bpc_runs > 0:
         jobs_root = math.ceil(total_product_qty / (eff_bpc_runs * root_pq))
     else:
         jobs_root = 0
     actual_runs_root = jobs_root * eff_bpc_runs
-    cost_jobs_root = eff_job_cost * actual_runs_root
+    cost_jobs_root = eff_root_job_cost * jobs_root
 
     log.debug(
         "report #%s root jobs: pq=%s jobs=%s actual_runs=%s "
         "job_cost=%s -> cost_root=%.2f",
         report_id, root_pq, jobs_root, actual_runs_root,
-        eff_job_cost, cost_jobs_root,
+        eff_root_job_cost, cost_jobs_root,
     )
 
     # 5. Per-node job costs (produced nodes with own blueprint)
-    cost_jobs_nodes = _node_job_costs(tree)
+    cost_jobs_nodes = _calc_node_job_costs(tree)
     cost_jobs = cost_jobs_root + cost_jobs_nodes
 
     # 6. BPC shortage: root runs beyond BPC capacity (quantity * max_runs)

@@ -82,7 +82,7 @@ def test_create_update_delete_cycle(db):
 def test_delete_blocked_by_references(db):
     _seed_sde(db)
     bpsm.create_user_blueprint(777, "bpc", max_runs=10)
-    plan_id = bpsm.create_plan("План", 888, 777, "bpc", "manufacturing", 100)
+    plan_id = bpsm.create_plan("План", 888, 1, 777, "bpc", "manufacturing")
 
     refs = bpsm.blueprint_references(777, "bpc")
     assert plan_id in refs["plans"]
@@ -100,10 +100,11 @@ def test_delete_blocked_by_references(db):
 
 def test_plan_lifecycle(db):
     _seed_sde(db)
-    plan_id = bpsm.create_plan("План", 888, 777, "bpc", "manufacturing", 100)
+    plan_id = bpsm.create_plan("План", 888, 2, 777, "bpc", "manufacturing")
 
     plan = bpsm.get_plan(plan_id)
     assert plan is not None and plan['label'] == "План"
+    assert plan['run_count'] == 2
     assert bpsm.get_plan_with_invention(plan_id)['invention'] is None
 
     # пул
@@ -119,8 +120,8 @@ def test_plan_lifecycle(db):
 def test_pool_many_active_plans(db):
     """is_active = «в пуле»: активных может быть много."""
     _seed_sde(db)
-    p1 = bpsm.create_plan("П1", 888, 777, "bpc", "manufacturing", 100)
-    p2 = bpsm.create_plan("П2", 888, 777, "bpc", "manufacturing", 50)
+    p1 = bpsm.create_plan("П1", 888, 1, 777, "bpc", "manufacturing")
+    p2 = bpsm.create_plan("П2", 888, 1, 777, "bpc", "manufacturing")
     bpsm.set_plan_in_pool(p1, True)
     bpsm.set_plan_in_pool(p2, True)
     pool_ids = {p['id'] for p in bpsm.list_pool_plans()}
@@ -133,7 +134,7 @@ def test_create_t2_plan_with_invention(db):
         label="Инвент",
         t2_product_typeid=888,
         t2_bp_typeid=777,
-        total_product_qty=10,
+        run_count=1,
         invention_params={
             "t1_bp_typeid": 500, "t1_bpc_runs": 1,
             "t1_invention_job_cost_per_run": 0.0,

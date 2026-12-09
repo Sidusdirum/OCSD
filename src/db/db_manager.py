@@ -1,7 +1,10 @@
+import logging
 import sqlite3
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Tuple
 from contextlib import contextmanager
+
+log = logging.getLogger("ocsd.db")
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 DB_PATH = BASE_DIR / "data" / "sql" / "Blueprints.sqlite"
@@ -14,6 +17,10 @@ ACTIVITY_REACTION = "reaction"
 
 VALID_BLUEPRINT_KINDS = ("bpo", "bpc", "reaction")
 VALID_PLAN_ACTIVITIES = (ACTIVITY_MANUFACTURING, ACTIVITY_REACTION)
+
+# Дефолтный ключ локации для стоимости запуска работ.
+# Будущее расширение (SCC/facility tax): ключ = system_id/region_id.
+DEFAULT_JOB_COST_LOCATION = "default"
 
 
 @contextmanager
@@ -262,7 +269,7 @@ def get_reaction_products_for_materials(
          material_quantity_per_bp,  # расход сырья на чертёж
          blueprint_typeid,          # reaction-чертёж
          product_typeid,            # производимый материал (из входного списка)
-         product_quantity}          #产量 рецепта
+         product_quantity}          # выход рецепта
 
     Нужно tree_builder'у (шаг 4): материал без manufacturing-чертежа
     может получаться реакцией — узел становится activity='reaction',
@@ -314,6 +321,8 @@ def validate_production_limit(bp_typeid: int, requested_runs: int) -> Tuple[bool
 
 # ==========================================
 # 5. Пользовательские чертежи (таблица `blueprint`)
+#    ВНИМАНИЕ: цена запуска работы здесь НЕ хранится -
+#    это свойство предмета/локации, см. production_job_costs (секция 7.5).
 # ==========================================
 
 def upsert_blueprint(
@@ -324,7 +333,6 @@ def upsert_blueprint(
         max_runs: int = 1,
         source: Optional[str] = None,
         base_cost: float = 0.0,
-        job_cost_per_run: float = 0.0,
         quantity: int = 1,
 ) -> None:
     """Создаёт или обновляет запись пользовательского чертежа."""
@@ -338,18 +346,16 @@ def upsert_blueprint(
     with get_connection() as conn:
         conn.execute("""
             INSERT INTO blueprint (bp_typeid, kind, me, te, max_runs, source,
-                                   base_cost, job_cost_per_run, quantity)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                   base_cost, quantity)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(bp_typeid, kind) DO UPDATE SET
                 me = excluded.me,
                 te = excluded.te,
                 max_runs = excluded.max_runs,
                 source = excluded.source,
                 base_cost = excluded.base_cost,
-                job_cost_per_run = excluded.job_cost_per_run,
                 quantity = excluded.quantity
-        """, (bp_typeid, kind, me, te, max_runs, source,
-              base_cost, job_cost_per_run, quantity))
+        """, (bp_typeid, kind, me, te, max_runs, source, base_cost, quantity))
 
 
 def get_blueprint_entry(bp_typeid: int, kind: str) -> Optional[Dict[str, Any]]:
@@ -402,10 +408,10 @@ def list_blueprints(kind: Optional[str] = None) -> List[Dict[str, Any]]:
 def update_blueprint_fields(bp_typeid: int, kind: str, **fields: Any) -> bool:
     """
     Частично обновляет запись чертежа.
-    Разрешённые поля: me, te, max_runs, source, base_cost, job_cost_per_run, quantity.
+    Разрешённые поля: me, te, max_runs, source, base_cost, quantity.
     Возвращает True, если запись существовала и была обновлена.
     """
-    allowed = {"me", "te", "max_runs", "source", "base_cost", "job_cost_per_run", "quantity"}
+    allowed = {"me", "te", "max_runs", "source", "base_cost", "quantity"}
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:
         return False
@@ -489,7 +495,6 @@ def get_effective_blueprint(
                 ubp.max_runs,
                 ubp.source,
                 ubp.base_cost,
-                ubp.job_cost_per_run,
                 ubp.quantity,
                 b.max_production_limit,
                 a.time_seconds,
@@ -574,32 +579,88 @@ def update_app_settings(
 
 
 # ==========================================
+# 7.5 Стоимость запуска работ (production_job_costs)
+#     Job cost - свойство РАБОТЫ по производству предмета (рецепта)
+#     в конкретной локации, а не копии чертежа и не плана.
+#     location_key: сегодня всегда 'default'; будущие SCC/facility tax -
+#     ключи по системам/регионам.
+# ==========================================
+
+def get_job_cost(
+        product_typeid: int,
+        location_key: str = DEFAULT_JOB_COST_LOCATION,
+) -> float:
+    """Цена запуска одной работы по рецепту предмета (0, если не задана)."""
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT job_cost_per_run FROM production_job_costs "
+            "WHERE product_typeid = ? AND location_key = ?",
+            (product_typeid, location_key),
+        ).fetchone()
+        return float(row['job_cost_per_run']) if row else 0.0
+
+
+def set_job_cost(
+        product_typeid: int,
+        job_cost_per_run: float,
+        location_key: str = DEFAULT_JOB_COST_LOCATION,
+) -> None:
+    """Устанавливает цену запуска работы для предмета (в локации)."""
+    if job_cost_per_run < 0:
+        raise ValueError("job_cost_per_run must be >= 0")
+    with get_connection() as conn:
+        conn.execute("""
+            INSERT INTO production_job_costs (product_typeid, location_key, job_cost_per_run)
+            VALUES (?, ?, ?)
+            ON CONFLICT(product_typeid, location_key) DO UPDATE SET
+                job_cost_per_run = excluded.job_cost_per_run
+        """, (product_typeid, location_key, job_cost_per_run))
+
+
+def list_job_costs(location_key: str = DEFAULT_JOB_COST_LOCATION) -> List[Dict[str, Any]]:
+    """Все заданные цены запуска работ (для отладки/UI)."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM production_job_costs WHERE location_key = ? "
+            "ORDER BY product_typeid",
+            (location_key,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+# ==========================================
 # 8. План производства (production_plan)
 # ==========================================
 
 def create_production_plan(
         label: str,
         product_typeid: int,
+        run_count: int,
         blueprint_bp_typeid: int,
         blueprint_kind: str,
         activity: str,
-        total_product_qty: int,
 ) -> int:
-    """Создаёт план, возвращает его id."""
+    """
+    Создаёт план, возвращает его id.
+
+    Объём плана выражается ТОЛЬКО через run_count (сколько раз BPC будет
+    запущен ЦЕЛИКОМ). Количество произведённых предметов вычисляется
+    потребителями: run_count * runs_per_copy * product_quantity.
+    """
     if blueprint_kind not in VALID_BLUEPRINT_KINDS:
-        raise ValueError(f"Недопустимый blueprint_kind: {blueprint_kind}")
+        raise ValueError(f"Invalid blueprint_kind: {blueprint_kind}. Expected one of {VALID_BLUEPRINT_KINDS}")
     if activity not in VALID_PLAN_ACTIVITIES:
-        raise ValueError(f"Недопустимая активность плана: {activity}. Ожидается manufacturing или reaction")
-    if total_product_qty <= 0:
-        raise ValueError(f"total_product_qty должен быть > 0, получено {total_product_qty}")
+        raise ValueError(f"Invalid plan activity: {activity}. Expected manufacturing or reaction")
+    if run_count < 1:
+        raise ValueError(f"run_count must be >= 1, got {run_count}")
 
     with get_connection() as conn:
         cur = conn.execute("""
             INSERT INTO production_plan
-                (label, product_typeid, total_product_qty,
+                (label, product_typeid, run_count,
                  blueprint_bp_typeid, blueprint_kind, activity)
             VALUES (?, ?, ?, ?, ?, ?)
-        """, (label, product_typeid, total_product_qty,
+        """, (label, product_typeid, run_count,
               blueprint_bp_typeid, blueprint_kind, activity))
         return cur.lastrowid
 
@@ -636,7 +697,7 @@ def list_plans() -> List[Dict[str, Any]]:
 
 def set_plan_active(plan_id: int, active: bool) -> None:
     """
-    Включает/выключает план в пуле производства (шаг 6+).
+    Включает/выключает план в пуле производства.
     Семантика: is_active = «план участвует в aggregate_active_plans».
     Флагов может быть много; другие планы не затрагиваются.
     """
@@ -663,7 +724,7 @@ def set_active_plan(plan_id: int) -> None:
     """
     LEGACY: делает план единственным активным (снимает флаг со всех).
     Используется переходным слоем bpc_management.set_active_scenario.
-    На Шаге 8 будет удалён; новый код используй set_plan_active.
+    Новый код используй set_plan_active.
     """
     with get_connection() as conn:
         conn.execute("UPDATE production_plan SET is_active = 0")
@@ -706,12 +767,12 @@ def clear_plan_strategy(plan_id: int) -> None:
 
 
 # ==========================================
-# 10. Параметры инвента (plan_invention)
+# 10. Параметры инвеента (plan_invention)
 # ==========================================
 
 def save_plan_invention(plan_id: int, params: Dict[str, Any]) -> None:
     """
-    Сохраняет/обновляет параметры инвента для плана.
+    Сохраняет/обновляет параметры инвеента для плана.
     params должен содержать ключи:
       t1_bp_typeid, t1_bpc_runs, t1_invention_job_cost_per_run,
       t2_manufacturing_job_cost_per_run, datacore_a_typeid, datacore_a_qty,
@@ -725,9 +786,9 @@ def save_plan_invention(plan_id: int, params: Dict[str, Any]) -> None:
     }
     missing = required - set(params.keys())
     if missing:
-        raise ValueError(f"Отсутствуют параметры инвента: {missing}")
+        raise ValueError(f"Отсутствуют параметры инвеента: {missing}")
     if params["t1_bpc_runs"] < 1:
-        raise ValueError("t1_bpc_runs должен быть >= 1")
+        raise ValueError("t1_bpc_runs must be >= 1")
 
     with get_connection() as conn:
         conn.execute("""
@@ -777,8 +838,29 @@ def get_plan_invention(plan_id: int) -> Optional[Dict[str, Any]]:
 # ==========================================
 # 11. Пользовательские BPC (совместимость старого API поверх `blueprint`)
 #     Переходный слой: id BPC = bp_typeid (PK таблицы blueprint составной).
-#     будет убран, когда GUI перейдёт на нативный API (GUI-шаг).
+#     будет убран, когда GUI перейдёт на нативный API.
 # ==========================================
+
+def _blueprint_label(row: Dict[str, Any], product_typeid: Optional[int] = None) -> str:
+    """
+    Readable name built from the blueprint data (no label column):
+        BPC Diium Core Defense Field Extender I (Runs: 40, ME: 10, TE: 20)
+    """
+    kind_label = {"bpo": "BPO", "bpc": "BPC", "reaction": "Reaction"}.get(
+        str(row.get("kind", "")).lower(),
+        str(row.get("kind", "?")).upper(),
+    )
+    if product_typeid is None:
+        sde = get_blueprint_row(row["bp_typeid"])
+        product_typeid = sde["product_typeid"] if sde else None
+    product_name = get_item_name(product_typeid) if product_typeid \
+        else f"Unknown ({row['bp_typeid']})"
+    return (
+        f"{kind_label} {product_name} "
+        f"(Runs: {row.get('max_runs', '?')}, "
+        f"ME: {row.get('me', '?')}, TE: {row.get('te', '?')})"
+    )
+
 
 def _bpc_entry_to_legacy(row: Dict[str, Any]) -> Dict[str, Any]:
     """Преобразует строку таблицы `blueprint` в формат старого user_bpc."""
@@ -786,13 +868,12 @@ def _bpc_entry_to_legacy(row: Dict[str, Any]) -> Dict[str, Any]:
         'id': row['bp_typeid'],
         'bp_typeid': row['bp_typeid'],
         'kind': row['kind'],
-        'label': f"BP {row['bp_typeid']} (ME {row['me']}, runs {row['max_runs']})",
+        'label': _blueprint_label(row),
         'max_runs': row['max_runs'],
         'me_current': row['me'],
         'te_current': row['te'],
         'source_type': row['source'] or '',
         'base_cost': row['base_cost'],
-        'job_cost_per_run': row['job_cost_per_run'],
         'quantity': row['quantity'],
     }
 
@@ -806,13 +887,13 @@ def create_user_bpc(
         is_t2: bool = False,
         source_type: Optional[str] = None,
         base_cost: float = 0.0,
-        job_cost_per_run: float = 0.0,
 ) -> int:
     """
     Создаёт/обновляет запись BPC в таблице `blueprint`.
-    Возвращает id BPC (= bp_typeid). Совместим со старым вызовом из new_bpc.py:
-    label и is_t2 принимаются, но не хранятся (в новой схеме нет колонки label;
-    T2 BPC и T1 BPC различаются typeid'ом продукта).
+    Возвращает id BPC (= bp_typeid). Label не хранится - имя формируется
+    из данных чертежа (см. _blueprint_label).
+    Цена копии (base_cost) и эффективность - свойства чертежа; стоимость
+    запуска работы - свойство предмета (production_job_costs), здесь не хранится.
     """
     upsert_blueprint(
         bp_typeid=bp_typeid,
@@ -822,7 +903,6 @@ def create_user_bpc(
         max_runs=max_runs,
         source=source_type,
         base_cost=base_cost,
-        job_cost_per_run=job_cost_per_run,
     )
     return bp_typeid
 
@@ -852,10 +932,7 @@ def list_user_bpcs(kind: Optional[str] = None) -> List[Dict[str, Any]]:
 
 
 def get_user_bpc_by_label(bp_typeid: int, label: str) -> Optional[Dict[str, Any]]:
-    """
-    Поиск по синтетической метке (в новой схеме нет колонки label).
-    Возвращает старую-формат запись или None.
-    """
+    """Поиск по сформированной метке (см. _blueprint_label)."""
     for entry in list_user_bpcs_for_bp_with_source(bp_typeid):
         if entry['label'] == label:
             return entry

@@ -52,8 +52,8 @@ def test_delete_blueprint_blocked_by_plan(db):
     _seed_sde(db)
     dbm.upsert_blueprint(777, "bpc", max_runs=10)
     plan_id = dbm.create_production_plan(
-        label="План", product_typeid=888, blueprint_bp_typeid=777,
-        blueprint_kind="bpc", activity="manufacturing", total_product_qty=10,
+        label="План", product_typeid=888, run_count=1,
+        blueprint_bp_typeid=777, blueprint_kind="bpc", activity="manufacturing",
     )
     # чертёж используется планом -> удаление запрещено
     with pytest.raises(ValueError, match="используется"):
@@ -68,8 +68,8 @@ def test_delete_blueprint_blocked_by_invention(db):
     _seed_sde(db)
     dbm.upsert_blueprint(777, "bpc", max_runs=10)
     plan_id = dbm.create_production_plan(
-        label="Инвент", product_typeid=888, blueprint_bp_typeid=777,
-        blueprint_kind="bpc", activity="manufacturing", total_product_qty=10,
+        label="Инвент", product_typeid=888, run_count=1,
+        blueprint_bp_typeid=777, blueprint_kind="bpc", activity="manufacturing",
     )
     dbm.save_plan_invention(plan_id, {
         "t1_bp_typeid": 500, "t1_bpc_runs": 1,
@@ -80,9 +80,8 @@ def test_delete_blueprint_blocked_by_invention(db):
         "decryptor_typeid": None,
         "t2_bp_typeid": 777, "t2_product_typeid": 888,
     })
-    # даже если план ссылается на 777 как T2 инвента - удаление запрещено
     refs = dbm.find_blueprint_references(777, "bpc")
-    assert 777 in refs["inventions"] or plan_id in refs["inventions"]
+    assert plan_id in refs["inventions"] or plan_id in refs["plans"]
     with pytest.raises(ValueError):
         dbm.delete_blueprint(777, "bpc")
 

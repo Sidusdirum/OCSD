@@ -5,10 +5,15 @@ Collects ALL plans with is_active=1 (the production pool) into one
 PoolReport: summed profit/costs, aggregated purchases, inventions and
 job groups by activity.
 
-Note on is_active semantics: in the current schema set_active_plan keeps
-a single globally active plan; the pool semantics ("many active plans")
-will be wired into the GUI on Step 8 (set_plan_active toggle). This
-module simply reads every plan with is_active=1.
+Note on is_active semantics: is_active = "plan is in the production
+pool"; many plans may be active. This module reads every plan with
+is_active=1 via get_pool_plans().
+
+Volume model: a plan stores ONLY run_count (how many times the BPC is
+launched fully). The produced volume is derived:
+    total_items = run_count * runs_per_copy * product_quantity
+Job costs are item properties (production_job_costs), resolved via
+db_manager.get_job_cost(product_typeid).
 
 Margin is DERIVED from summed totals (profit / revenue_net), not summed
 per-plan margins (summing margins is meaningless).
@@ -23,8 +28,8 @@ from src.db.db_manager import (
     get_blueprint_row,
     get_plan_strategy,
     get_plan_invention,
+    get_job_cost,
 )
-
 from src.db.market import DEFAULT_REGION_ID
 from src.core.tree_builder import build_scenario_tree
 from src.core.profit import calculate_profit, ProfitReport
@@ -73,44 +78,61 @@ class PoolReport:
 # Internal helpers
 # ==========================================
 
-def _build_plan_tree(plan: Dict[str, Any], region_id: int):
-    """Builds the tree for one plan using its blueprint entry and strategy."""
+def _plan_context(plan: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Resolved context of one plan: blueprint entry, SDE row, derived volume.
+    Returns keys: entry, sde, runs_per_copy, pq, run_count, total_items.
+    """
     entry = get_blueprint_entry(plan['blueprint_bp_typeid'], plan['blueprint_kind'])
+    sde = get_blueprint_row(plan['blueprint_bp_typeid'], plan['activity'])
+
+    runs_per_copy = entry['max_runs'] if entry else 1
+    pq = (sde['product_quantity'] or 1) if sde else 1
+    run_count = plan.get('run_count', 1) or 1
+    total_items = run_count * runs_per_copy * pq
+
+    return {
+        "entry": entry,
+        "sde": sde,
+        "runs_per_copy": runs_per_copy,
+        "pq": pq,
+        "run_count": run_count,
+        "total_items": total_items,
+    }
+
+
+def _build_plan_tree(plan: Dict[str, Any], ctx: Dict[str, Any], region_id: int):
+    """Builds the production tree for one plan."""
     strategy = get_plan_strategy(plan['id']) or None
+    entry = ctx['entry']
 
     return build_scenario_tree(
         bp_typeid=plan['blueprint_bp_typeid'],
-        total_product_qty=plan['total_product_qty'],
+        total_product_qty=ctx['total_items'],
         me=entry['me'] if entry else 0,
-        bpc_max_runs=entry['max_runs'] if entry else 1,
+        bpc_max_runs=ctx['runs_per_copy'],
         strategy_map=strategy,
         region_id=region_id,
+        jobs_root_override=ctx['run_count'],
     )
 
 
-def _root_jobs(plan: Dict[str, Any]) -> tuple:
+def _root_jobs(plan: Dict[str, Any], ctx: Dict[str, Any]) -> tuple:
     """
     Root job runs and cost for the plan's activity.
+    Jobs come from the plan's run_count (full BPC launches);
+    job cost is a property of the produced item (production_job_costs).
     Returns (activity, runs, cost).
     """
-    entry = get_blueprint_entry(plan['blueprint_bp_typeid'], plan['blueprint_kind'])
-    max_runs = entry['max_runs'] if entry else 1
-    job_cost = entry['job_cost_per_run'] if entry else 0.0
-
-    sde = get_blueprint_row(plan['blueprint_bp_typeid'], plan['activity'])
-    pq = (sde['product_quantity'] or 1) if sde else 1
-
-    runs = max_runs
-    if max_runs > 0:
-        jobs = math.ceil(plan['total_product_qty'] / (max_runs * pq))
-        runs = jobs * max_runs
-
-    return plan['activity'], runs, job_cost * runs
+    job_cost = get_job_cost(plan['product_typeid'])
+    runs = ctx['run_count'] * ctx['runs_per_copy']
+    return plan['activity'], runs, job_cost * ctx['run_count']
 
 
 def _node_jobs(tree: List[Dict[str, Any]]) -> Dict[str, tuple]:
     """
     Job runs/cost per activity for produced nodes with own blueprint.
+    Node job cost = production_job_costs for the node's PRODUCT.
     Returns {activity: (runs, cost)}.
     """
     result: Dict[str, tuple] = {}
@@ -120,7 +142,8 @@ def _node_jobs(tree: List[Dict[str, Any]]) -> Dict[str, tuple]:
             if n.get("produce") and n.get("has_own_bp"):
                 activity = n.get("activity") or "manufacturing"
                 runs = n.get("actual_runs") or 0
-                cost = (n.get("job_cost_per_run") or 0.0) * runs
+                product_tid = n.get("typeid")
+                cost = get_job_cost(product_tid) * runs if product_tid else 0.0
                 prev_runs, prev_cost = result.get(activity, (0, 0.0))
                 result[activity] = (prev_runs + runs, prev_cost + cost)
             walk(n.get("children", []))
@@ -151,10 +174,11 @@ def aggregate_active_plans(
     plans = get_pool_plans()
 
     for plan in plans:
-        tree = _build_plan_tree(plan, region_id)
+        ctx = _plan_context(plan)
+        tree = _build_plan_tree(plan, ctx, region_id)
         report = calculate_profit(
             tree=tree,
-            total_product_qty=plan['total_product_qty'],
+            total_product_qty=ctx['total_items'],
             product_typeid=plan['product_typeid'],
             scenario_id=plan['id'],
             region_id=region_id,
@@ -181,7 +205,7 @@ def aggregate_active_plans(
             inv = get_plan_invention(plan['id'])
             t2bp = inv['t2_bp_typeid'] if inv else 0
             agg = pool.inventions.setdefault(
-                t2bp, PoolInvention(t2_bp_typeid=t2bp)
+                t2bp, PoolInvention(t2_bp_typeid=t2bp)   # было t2_bp -> NameError
             )
             agg.attempts += report.invention_attempts
             agg.expected_cost += report.invention_cost
@@ -195,7 +219,7 @@ def aggregate_active_plans(
                     + inv['datacore_b_qty'] * attempts
 
         # --- jobs (root + produced nodes) ---
-        activity, root_runs, root_cost = _root_jobs(plan)
+        activity, root_runs, root_cost = _root_jobs(plan, ctx)
         _merge_jobs(pool, activity, root_runs, root_cost)
         for act, (runs, cost) in _node_jobs(tree).items():
             _merge_jobs(pool, act, runs, cost)
