@@ -149,15 +149,16 @@ def init_schema() -> None:
         )
     """)
 
+    # Decryptors columns: type_id, name, chance_multiplier, runs, me, te
     decryptor_data = [
-        (34201, "Augmentation", 0.6, 9, -2, 2),
-        (34202, "Optimized Augmentation", 0.9, 7, 2, 0),
-        (34203, "Symmetry", 1.0, 2, 1, 8),
-        (34204, "Process", 1.1, 0, 3, 6),
-        (34205, "Accelerant", 1.2, 1, 2, 10),
-        (34206, "Parity", 1.5, 3, 1, -2),
-        (34207, "Attainment", 1.8, 4, -1, 4),
-        (34208, "Optimized Attainment", 1.9, 2, 1, -2),
+        (34203, "Augmentation Decryptor", 0.6, 9, -2, 2),
+        (34208, "Optimized Augmentation Decryptor", 0.9, 7, 2, 0),
+        (34206, "Symmetry Decryptor", 1.0, 2, 1, 8),
+        (34205, "Process Decryptor", 1.1, 0, 3, 6),
+        (34201, "Accelerant Decryptor", 1.2, 1, 2, 10),
+        (34204, "Parity Decryptor", 1.5, 3, 1, -2),
+        (34202, "Attainment Decryptor", 1.8, 4, -1, 4),
+        (34207, "Optimized Attainment Decryptor", 1.9, 2, 1, -2),
     ]
     cur.executemany(
         "INSERT INTO decryptors (typeid, name, chance_multiplier, runs_modifier, me_modifier, te_modifier) "

@@ -12,8 +12,15 @@ Key changes (job-cost rework):
 - cost_jobs = root(job_cost × actual_runs) + Σ produced nodes
   (get_job_cost(node product) × node.actual_runs);
 - carried over from earlier steps: per-node jobs (product_quantity aware),
-  bpc_shortage, invention error handling, invention_attempts, reaction nodes
-  are not purchased (their raw materials are), taxes from app_settings.
+  bpc_shortage, invention error handling, reaction nodes are not purchased
+  (their raw materials are), taxes from app_settings.
+
+Invention (T2) volume model (editor-driven):
+- the editor computes invention attempts itself (run_count of T1 BPC jobs ×
+  T1 max_runs) and passes invention_total_attempts; cost_bpc =
+  expected_cost × ALL attempts (failed attempts are spent too);
+- without the override, attempts are derived from the production volume:
+  ceil(total / virtual_bpc.runs) (legacy behavior).
 
 Public API (calculate_profit signature, ProfitReport/PurchasedItem fields)
 is backward compatible.
@@ -86,7 +93,7 @@ class ProfitReport:
     invention_chance: Optional[float] = None
     invention_error: Optional[str] = None   # e.g. zero chance / calc failure
     bpc_shortage: int = 0                   # root runs beyond BPC capacity
-    invention_attempts: int = 0             # T2 BPCs (invention attempts) needed
+    invention_attempts: int = 0             # invention attempts spent
 
 
 # ==========================================
@@ -179,15 +186,14 @@ def _calc_node_job_costs(tree: List[Dict[str, Any]]) -> float:
         for n in nodes:
             if n.get("produce") and n.get("has_own_bp"):
                 product_tid = n.get("typeid")  # the item this node produces
-                runs = n.get("actual_runs") or 0
-                if product_tid is not None and runs:
+                jobs = n.get("jobs_needed") or 0
+                if product_tid is not None and jobs:
                     unit = get_job_cost(product_tid)
-                    jobs = n.get("jobs_needed") or 0
                     cost = unit * jobs
                     if cost > 0:
                         log.debug(
-                            "node job: product=%s (%s) job_cost=%s runs=%s -> %.2f",
-                            product_tid, n.get("name"), unit, runs, cost,
+                            "node job: product=%s (%s) job_cost=%s jobs=%s -> %.2f",
+                            product_tid, n.get("name"), unit, jobs, cost,
                         )
                     total += cost
             walk(n.get("children", []))
@@ -213,13 +219,19 @@ def calculate_profit(
         bpc_max_runs: Optional[int] = None,
         is_invention_scenario: Optional[bool] = None,
         root_product_quantity: Optional[int] = None,
+        invention_params: Optional[Dict[str, Any]] = None,          # live override (editor, before Save)
+        invention_total_attempts: Optional[int] = None,             # editor-computed attempts (run_count x T1 runs)
 ) -> ProfitReport:
     """
     Calculates plan economics (former scenario economics).
     - scenario_id (plan id): BPC params and invention flag come from the DB,
-      overridable by explicit arguments.
-    - job_cost_per_run overrides ONLY the root operation cost (live editing
+      overridable by explicit arguments; explicit args > plan.
+    - job_cost_per_job overrides ONLY the root operation cost (live editing
       in the GUI before Save); component costs come from production_job_costs.
+    - invention_params: live invention block (editor, before Save).
+    - invention_total_attempts: attempts computed by the caller (editor
+      model: run_count of T1 BPC jobs × T1 max_runs); cost_bpc covers ALL
+      attempts. Without it, attempts are derived from the volume.
     - scenario_id=None: uses the passed arguments (or defaults).
     """
     report_id = next(_REPORT_SEQ)
@@ -230,11 +242,11 @@ def calculate_profit(
     # 1. Load plan and related records (if id given)
     plan = get_production_plan(scenario_id) if scenario_id is not None else None
     blueprint_entry = None
-    invention_params = None
     if plan:
         blueprint_entry = get_blueprint_entry(
             plan['blueprint_bp_typeid'], plan['blueprint_kind']
         )
+    if invention_params is None and plan:
         invention_params = get_plan_invention(scenario_id)
 
     # 2. Global taxes from app_settings
@@ -252,7 +264,7 @@ def calculate_profit(
         eff_bpc_runs = bpc_max_runs if bpc_max_runs is not None else 1
         eff_bpc_id = user_bpc_id
 
-    # Invention flag: explicit arg > presence of plan_invention
+    # Invention flag: explicit arg > presence of invention params
     if is_invention_scenario is not None:
         eff_is_invention = is_invention_scenario
     else:
@@ -336,9 +348,14 @@ def calculate_profit(
             invention_error = str(exc)
             log.warning("report #%s invention failed: %s", report_id, exc)
         if virtual_bpc:
-            # How many T2 BPCs are needed to cover the whole volume
-            if virtual_bpc.runs > 0:
+            if invention_total_attempts is not None:
+                # Editor model: attempts are spent up front
+                # (run_count of T1 BPC jobs × T1 max_runs)
+                invention_attempts = max(0, int(invention_total_attempts))
+            elif virtual_bpc.runs > 0:
+                # Legacy: how many attempts cover the production volume
                 invention_attempts = math.ceil(total_product_qty / virtual_bpc.runs)
+            # ALL attempts are spent, failed ones too
             cost_bpc = virtual_bpc.expected_cost * invention_attempts
             log.info(
                 "report #%s invention: chance=%.4f attempts=%s "

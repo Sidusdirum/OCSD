@@ -8,6 +8,9 @@ Model (top-down):
   - Child consumption uses the PARENT's me/max_runs (parent ME reduces the
     parent's per-run material usage):
         per_job = ceil(base * (1 - parent.me/100) * parent.max_runs)
+    EVE exception: materials with base quantity of 1 per run are NOT reduced
+    by ME (verified on Mobile Tractor Unit, ME 10: Wetware Mainframe and
+    Small Tractor Beam I stay at full quantity).
   - Jobs of a node use its OWN params:
         jobs = ceil(qty / (max_runs * product_quantity))
   - The root product is NOT a node; root jobs:
@@ -158,7 +161,12 @@ def _build_nodes(
 
     nodes: List[Dict[str, Any]] = []
     for mat_id, base in materials.items():
-        per_job = math.ceil(base * me_factor * ctx['max_runs'])
+        # EVE exception: ME does not reduce materials whose base usage is
+        # exactly 1 per run (e.g. Wetware Mainframe on Mobile Tractor Unit).
+        if ctx['has_me'] and base == 1 and ctx['me'] > 0:
+            per_job = ctx['max_runs']
+        else:
+            per_job = math.ceil(base * me_factor * ctx['max_runs'])
         qty = per_job * ctx['jobs']
 
         produce_self = True
@@ -517,14 +525,14 @@ def _annotate_prices(
         unit_sell = _price(prices, tid, "min_sell_price") if tid is not None else None
 
         if unit_buy is not None:
-            node["buy_price"] = unit_buy * qty
+            node["buy_price"] = unit_buy
         if unit_sell is not None:
-            node["sell_price"] = unit_sell * qty
+            node["sell_price"] = unit_sell
 
         if node.get("produce"):
             unit_cost = _produce_unit_cost(node, prices)
             if unit_cost is not None:
-                node["produce_price"] = unit_cost * qty
+                node["produce_price"] = unit_cost
             elif unit_buy is None and unit_sell is None:
                 log.debug(
                     "price missing for produced node %s (%s) -> "

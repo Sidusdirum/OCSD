@@ -252,6 +252,14 @@ def get_invention_info_for_t2_product(t2_product_typeid: int) -> Optional[Dict[s
         "datacores": [dict(d) for d in datacores],
     }
 
+def list_decryptors() -> List[Dict[str, Any]]:
+    """Все декрипторы (для combo в GUI)."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT typeid, name, chance_multiplier, runs_modifier, "
+            "       me_modifier, te_modifier FROM decryptors ORDER BY name"
+        ).fetchall()
+        return [dict(r) for r in rows]
 
 # ==========================================
 # 3.5 Реакции (SDE, activity='reaction')
