@@ -1,7 +1,8 @@
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QLabel, QLineEdit, QComboBox, QPushButton, QFrame,
-    QCompleter, QSizePolicy, QMessageBox, QTreeView, QScrollArea
+    QCompleter, QSizePolicy, QMessageBox, QTreeView, QScrollArea,
+    QCheckBox
 )
 from PySide6.QtCore import Qt, QStringListModel, QTimer, QModelIndex, Signal
 from PySide6.QtGui import QDoubleValidator, QIntValidator
@@ -16,6 +17,7 @@ from src.db.db_manager import (
     get_job_cost,
     set_job_cost,
     update_production_plan,
+    set_plan_active,
     get_invention_info_for_t2_product,
     get_materials_for_blueprint,
     get_invention_skill_bonus,
@@ -117,6 +119,13 @@ class ScenarioEditorPage(QWidget):
         self.lbl_scenario_name = QLabel("Scenario name:")
         self.lbl_scenario_name.setFixedWidth(110)
         self.input_scenario_name = QLineEdit("New scenario")
+        # Fixed (shorter) width: the row now also hosts the pool checkbox,
+        # so the name field no longer stretches - the header width is kept.
+        self.input_scenario_name.setFixedWidth(280)
+        self.chk_pool = QCheckBox("Include in pool")
+        self.chk_pool.setToolTip(
+            "Include this plan in the Overview production pool (is_active)."
+        )
         self.btn_save = QPushButton("Save")
         self.btn_save.setProperty("class", "primary")
         self.btn_save.setFixedWidth(100)
@@ -126,7 +135,9 @@ class ScenarioEditorPage(QWidget):
         self.btn_delete.setEnabled(False)
 
         header_layout.addWidget(self.lbl_scenario_name)
-        header_layout.addWidget(self.input_scenario_name, stretch=1)
+        header_layout.addWidget(self.input_scenario_name)
+        header_layout.addWidget(self.chk_pool)
+        header_layout.addStretch(1)
         header_layout.addWidget(self.btn_save)
         header_layout.addWidget(self.btn_delete)
         main_layout.addLayout(header_layout)
@@ -682,6 +693,17 @@ class ScenarioEditorPage(QWidget):
         self.input_produce.setText(display_name)
         self.current_product_id, self.current_bp_typeid = self._product_map[display_name]
         self.local_strategy = {}   # reset strategy for a new product
+
+        # Changing the product "forgets" the loaded plan: Save must create a
+        # NEW plan instead of overwriting the one that was open.
+        self.current_scenario_id = None
+        self.current_user_bpc_id = None
+        self._invention = None
+        self._tree_sig = None
+        self.input_scenario_name.setText("New scenario")
+        self.chk_pool.setChecked(False)
+        self.btn_delete.setEnabled(False)
+
         _debug(f"product selected: id={self.current_product_id} bp={self.current_bp_typeid}")
 
         # Load the stored job cost for this item's job
@@ -945,11 +967,11 @@ class ScenarioEditorPage(QWidget):
                     self.tree_view.setExpanded(child_index, True)
                     traverse(child, child_index)
 
-        root_index = self.tree_model.index(0, 0, QModelIndex())
-        self.tree_view.setExpanded(root_index, True)
-        if self.tree_model.root_node.children:
-            root_node = self.tree_model.root_node.children[0]
-            traverse(root_node, root_index)
+        # Iterate ALL top-level nodes, not only the first root.
+        for i, top_node in enumerate(self.tree_model.root_node.children):
+            top_index = self.tree_model.index(i, 0, QModelIndex())
+            self.tree_view.setExpanded(top_index, True)
+            traverse(top_node, top_index)
 
     # ==========================================
     # Save / Delete
@@ -1082,20 +1104,28 @@ class ScenarioEditorPage(QWidget):
                 # - job cost is an item property (production_job_costs);
                 # - run_count / label are production_plan fields.
                 set_job_cost(self.current_product_id, job_cost)
+
                 update_production_plan(
                     self.current_scenario_id,
                     run_count=run_count,
                     label=label,
                 )
+                # Save local strategy to DB (was missing in this branch)
+                for tid, produce in self.local_strategy.items():
+                    set_component_strategy(self.current_scenario_id, tid, produce)
                 _debug(
                     f"plan #{self.current_scenario_id} updated: "
                     f"run_count={run_count}, job_cost={job_cost:.2f}"
                 )
+
                 QMessageBox.information(
                     self, "Success",
                     f"Scenario #{self.current_scenario_id} updated.\n"
                     f"Will produce {self._total_items():,} items."
                 )
+
+            # Pool membership (is_active) is a plan property, not an item one.
+            set_plan_active(self.current_scenario_id, self.chk_pool.isChecked())
 
             self._rebuild_visual_tree()
             self._calculate_and_show_economy(update_tree=False)
@@ -1126,6 +1156,7 @@ class ScenarioEditorPage(QWidget):
             self._tree_sig = None
             self.input_scenario_name.setText("New scenario")
             self.input_scenario_name.setReadOnly(False)
+            self.chk_pool.setChecked(False)
             self.btn_delete.setEnabled(False)
             self.input_produce.clear()
             self.combo_bpc.clear()
@@ -1335,6 +1366,7 @@ class ScenarioEditorPage(QWidget):
         self.btn_delete.setEnabled(True)
         self.input_scenario_name.setReadOnly(False)
         self.input_scenario_name.setText(scenario['label'])
+        self.chk_pool.setChecked(bool(scenario.get('is_active')))
 
         # Load strategy from DB into local state
         self.local_strategy = get_strategy_map_for_scenario(scenario_id)
