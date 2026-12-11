@@ -5,22 +5,20 @@ Collects ALL plans with is_active=1 (the production pool) into one
 PoolReport: summed profit/costs, aggregated purchases, inventions and
 job groups by activity.
 
-Note on is_active semantics: is_active = "plan is in the production
-pool"; many plans may be active. This module reads every plan with
-is_active=1 via get_pool_plans().
+Volume model is NOT re-derived here: it comes from the single source of
+truth src.core.invention.derive_plan_volume (same as the editor), so the
+Overview can never disagree with the PlanEditor.
 
-Volume model: a plan stores ONLY run_count (how many times the BPC is
-launched fully). The produced volume is derived:
-    total_items = run_count * runs_per_copy * product_quantity
-Job costs are item properties (production_job_costs), resolved via
-db_manager.get_job_cost(product_typeid).
+Datacores and the decryptor are invention inputs (they are part of the BPC
+cost, not the materials tree); they are ALSO listed in the purchases view
+so the factory knows it must buy them.
 
 Margin is DERIVED from summed totals (profit / revenue_net), not summed
 per-plan margins (summing margins is meaningless).
 """
-import math
+import logging
 from dataclasses import dataclass, field
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any
 
 from src.db.db_manager import (
     get_pool_plans,
@@ -29,10 +27,14 @@ from src.db.db_manager import (
     get_plan_strategy,
     get_plan_invention,
     get_job_cost,
+    get_item_name,
 )
-from src.db.market import DEFAULT_REGION_ID
+from src.db.market import DEFAULT_REGION_ID, get_prices_bulk
 from src.core.tree_builder import build_scenario_tree
 from src.core.profit import calculate_profit, ProfitReport
+from src.core.invention import calculate_invention_cost, derive_plan_volume
+
+log = logging.getLogger("ocsd.core.aggregate")
 
 
 @dataclass
@@ -70,7 +72,6 @@ class PoolReport:
     purchases: Dict[int, PoolPurchase] = field(default_factory=dict)
     inventions: Dict[int, PoolInvention] = field(default_factory=dict)
     jobs: Dict[str, PoolJobGroup] = field(default_factory=dict)
-    # Per-plan reports (details for the Overview UI on Step 9)
     reports: Dict[int, ProfitReport] = field(default_factory=dict)
 
 
@@ -78,55 +79,81 @@ class PoolReport:
 # Internal helpers
 # ==========================================
 
-def _plan_context(plan: Dict[str, Any]) -> Dict[str, Any]:
+def _plan_context(plan: Dict[str, Any], region_id: int) -> Dict[str, Any]:
     """
-    Resolved context of one plan: blueprint entry, SDE row, derived volume.
-    Returns keys: entry, sde, runs_per_copy, pq, run_count, total_items.
+    Resolved context of one plan via derive_plan_volume (single source).
+
+    Returns keys: entry, sde, pq, run_count, volume (PlanVolume or None),
+    invention, virtual. volume is None when a T2 plan's invention cannot
+    be computed (no virtual T2 BPC).
     """
     entry = get_blueprint_entry(plan['blueprint_bp_typeid'], plan['blueprint_kind'])
     sde = get_blueprint_row(plan['blueprint_bp_typeid'], plan['activity'])
-
-    runs_per_copy = entry['max_runs'] if entry else 1
     pq = (sde['product_quantity'] or 1) if sde else 1
     run_count = plan.get('run_count', 1) or 1
-    total_items = run_count * runs_per_copy * pq
+
+    inv = get_plan_invention(plan['id'])
+    if inv is not None:
+        virtual = None
+        try:
+            virtual = calculate_invention_cost(
+                t1_bp_typeid=inv['t1_bp_typeid'],
+                decryptor_typeid=inv.get('decryptor_typeid'),
+                t1_job_cost_per_attempt=inv.get('t1_invention_job_cost_per_run', 0.0),
+                region_id=region_id,
+            )
+        except ValueError as exc:
+            log.warning("plan #%s: invention not computable: %s", plan['id'], exc)
+        if virtual is None:
+            return {
+                "entry": entry, "sde": sde, "pq": pq, "run_count": run_count,
+                "volume": None, "invention": inv, "virtual": None,
+            }
+        volume = derive_plan_volume(
+            run_count=run_count, product_quantity=pq,
+            t1_bpc_runs=int(inv.get('t1_bpc_runs', 1) or 1), virtual=virtual,
+        )
+    else:
+        volume = derive_plan_volume(
+            run_count=run_count, product_quantity=pq,
+            bpc_max_runs=(entry['max_runs'] if entry else 1),
+            bpc_me=(entry['me'] if entry else 0),
+        )
+        virtual = None
 
     return {
-        "entry": entry,
-        "sde": sde,
-        "runs_per_copy": runs_per_copy,
-        "pq": pq,
-        "run_count": run_count,
-        "total_items": total_items,
+        "entry": entry, "sde": sde, "pq": pq, "run_count": run_count,
+        "volume": volume, "invention": inv, "virtual": virtual,
     }
 
 
 def _build_plan_tree(plan: Dict[str, Any], ctx: Dict[str, Any], region_id: int):
-    """Builds the production tree for one plan."""
+    """Builds the production tree for one plan (invention-aware)."""
     strategy = get_plan_strategy(plan['id']) or None
-    entry = ctx['entry']
-
+    vol = ctx['volume']
     return build_scenario_tree(
         bp_typeid=plan['blueprint_bp_typeid'],
-        total_product_qty=ctx['total_items'],
-        me=entry['me'] if entry else 0,
-        bpc_max_runs=ctx['runs_per_copy'],
+        total_product_qty=max(1, int(vol.total_items)),
+        me=vol.me,
+        bpc_max_runs=vol.runs_per_copy,
         strategy_map=strategy,
         region_id=region_id,
-        jobs_root_override=ctx['run_count'],
+        jobs_root_override=vol.jobs_root,
     )
 
 
 def _root_jobs(plan: Dict[str, Any], ctx: Dict[str, Any]) -> tuple:
     """
     Root job runs and cost for the plan's activity.
-    Jobs come from the plan's run_count (full BPC launches);
-    job cost is a property of the produced item (production_job_costs).
+    Runs come from the plan's jobs_root (full BPC launches; for invention
+    that is the number of invented T2 BPCs). Job cost is a property of the
+    produced item (production_job_costs).
     Returns (activity, runs, cost).
     """
+    vol = ctx['volume']
     job_cost = get_job_cost(plan['product_typeid'])
-    runs = ctx['run_count'] * ctx['runs_per_copy']
-    return plan['activity'], runs, job_cost * ctx['run_count']
+    runs = vol.jobs_root * vol.runs_per_copy
+    return plan['activity'], runs, job_cost * vol.jobs_root
 
 
 def _node_jobs(tree: List[Dict[str, Any]]) -> Dict[str, tuple]:
@@ -158,6 +185,43 @@ def _merge_jobs(pool: PoolReport, activity: str, runs: int, cost: float) -> None
     group.cost += cost
 
 
+def _add_purchase(pool: PoolReport, typeid: int, qty: int, unit_price: float) -> None:
+    """Adds qty of an item to the pool purchases (name resolved from SDE)."""
+    if not typeid or qty <= 0:
+        return
+    agg = pool.purchases.setdefault(typeid, PoolPurchase(typeid, get_item_name(typeid)))
+    agg.qty += qty
+    agg.total_cost += unit_price * qty
+
+
+def _add_invention_purchases(
+        pool: PoolReport, inv: Dict[str, Any], attempts: int, region_id: int
+) -> None:
+    """
+    Datacores and the decryptor are invention inputs: list them in the
+    purchases view (qty per whole pool volume). Prices = max_buy_price
+    (the "default" purchase side used by profit.py).
+    """
+    if attempts <= 0:
+        return
+    ids = [inv['datacore_a_typeid'], inv['datacore_b_typeid']]
+    dec = inv.get('decryptor_typeid')
+    if dec:
+        ids.append(dec)
+    prices = get_prices_bulk(ids, region_id)
+
+    def unit_of(tid: int) -> float:
+        p = prices.get(tid)
+        return float(p.get('max_buy_price') or 0.0) if p else 0.0
+
+    _add_purchase(pool, inv['datacore_a_typeid'],
+                  int(inv['datacore_a_qty']) * attempts, unit_of(inv['datacore_a_typeid']))
+    _add_purchase(pool, inv['datacore_b_typeid'],
+                  int(inv['datacore_b_qty']) * attempts, unit_of(inv['datacore_b_typeid']))
+    if dec:
+        _add_purchase(pool, dec, attempts, unit_of(dec))
+
+
 # ==========================================
 # Public API
 # ==========================================
@@ -174,15 +238,25 @@ def aggregate_active_plans(
     plans = get_pool_plans()
 
     for plan in plans:
-        ctx = _plan_context(plan)
+        ctx = _plan_context(plan, region_id)
+        vol = ctx['volume']
+
+        if vol is None or vol.total_items < 1:
+            # Invention not computable, or 0 produced items -> nothing to make.
+            log.warning("plan #%s: zero/uncomputable production volume - skipped", plan['id'])
+            pool.plan_ids.append(plan['id'])
+            continue
+
         tree = _build_plan_tree(plan, ctx, region_id)
+
         report = calculate_profit(
             tree=tree,
-            total_product_qty=ctx['total_items'],
+            total_product_qty=vol.total_items,
             product_typeid=plan['product_typeid'],
             scenario_id=plan['id'],
             region_id=region_id,
             price_mode="default",
+            plan_volume=vol,
         )
 
         # --- sums ---
@@ -192,7 +266,7 @@ def aggregate_active_plans(
         pool.revenue_net += report.revenue_net_default
         pool.cost_total += report.cost_total
 
-        # --- purchases ---
+        # --- purchases (materials from the tree) ---
         for item in report.purchased_items:
             agg = pool.purchases.setdefault(
                 item.typeid, PoolPurchase(item.typeid, item.name)
@@ -200,23 +274,21 @@ def aggregate_active_plans(
             agg.qty += item.qty
             agg.total_cost += (item.total_price_used or 0.0)
 
-        # --- inventions ---
-        if report.is_invention and report.invention_attempts > 0:
-            inv = get_plan_invention(plan['id'])
-            t2bp = inv['t2_bp_typeid'] if inv else 0
-            agg = pool.inventions.setdefault(
-                t2bp, PoolInvention(t2_bp_typeid=t2bp)   # было t2_bp -> NameError
-            )
-            agg.attempts += report.invention_attempts
+        # --- inventions (+ their inputs as purchases) ---
+        if vol.is_invention and ctx['invention']:
+            inv = ctx['invention']
+            attempts = vol.attempts
+            t2bp = inv.get('t2_bp_typeid') or 0
+            agg = pool.inventions.setdefault(t2bp, PoolInvention(t2_bp_typeid=t2bp))
+            agg.attempts += attempts
             agg.expected_cost += report.invention_cost
-            if inv:
-                attempts = report.invention_attempts
-                agg.datacores[inv['datacore_a_typeid']] = \
-                    agg.datacores.get(inv['datacore_a_typeid'], 0) \
-                    + inv['datacore_a_qty'] * attempts
-                agg.datacores[inv['datacore_b_typeid']] = \
-                    agg.datacores.get(inv['datacore_b_typeid'], 0) \
-                    + inv['datacore_b_qty'] * attempts
+            agg.datacores[inv['datacore_a_typeid']] = (
+                    agg.datacores.get(inv['datacore_a_typeid'], 0)
+                    + int(inv['datacore_a_qty']) * attempts)
+            agg.datacores[inv['datacore_b_typeid']] = (
+                    agg.datacores.get(inv['datacore_b_typeid'], 0)
+                    + int(inv['datacore_b_qty']) * attempts)
+            _add_invention_purchases(pool, inv, attempts, region_id)
 
         # --- jobs (root + produced nodes) ---
         activity, root_runs, root_cost = _root_jobs(plan, ctx)

@@ -15,15 +15,23 @@ Key changes (job-cost rework):
   bpc_shortage, invention error handling, reaction nodes are not purchased
   (their raw materials are), taxes from app_settings.
 
+Volume model — SINGLE SOURCE OF TRUTH:
+- callers may pass plan_volume (from invention.derive_plan_volume). When
+  given, it is authoritative and overrides every self-derived volume value:
+  total_product_qty, eff_bpc_runs (runs_per_copy), eff_is_invention,
+  jobs_root, and invention attempts. The editor and the pool aggregator
+  both pass it, so their numbers can never drift apart.
+
 Invention (T2) volume model (editor-driven):
 - the editor computes invention attempts itself (run_count of T1 BPC jobs ×
   T1 max_runs) and passes invention_total_attempts; cost_bpc =
   expected_cost × ALL attempts (failed attempts are spent too);
 - without the override, attempts are derived from the production volume:
-  ceil(total / virtual_bpc.runs) (legacy behavior).
+  ceil(total / virtual_bpc.runs) (legacy behavior, only reached when
+  plan_volume is not supplied).
 
 Public API (calculate_profit signature, ProfitReport/PurchasedItem fields)
-is backward compatible.
+is backward compatible: plan_volume is an optional keyword-only addition.
 """
 import itertools
 import logging
@@ -41,7 +49,8 @@ from src.db.db_manager import (
     get_job_cost,
 )
 from src.db.market import get_prices_bulk, DEFAULT_REGION_ID
-from src.core.invention import VirtualT2BPC, calculate_invention_cost
+from src.core.invention import VirtualT2BPC, calculate_invention_cost, PlanVolume
+
 
 log = logging.getLogger("ocsd.core.profit")
 
@@ -221,6 +230,7 @@ def calculate_profit(
         root_product_quantity: Optional[int] = None,
         invention_params: Optional[Dict[str, Any]] = None,          # live override (editor, before Save)
         invention_total_attempts: Optional[int] = None,             # editor-computed attempts (run_count x T1 runs)
+        plan_volume: Optional[PlanVolume] = None,   # authoritative volume (editor/aggregate)
 ) -> ProfitReport:
     """
     Calculates plan economics (former scenario economics).
@@ -249,6 +259,10 @@ def calculate_profit(
     if invention_params is None and plan:
         invention_params = get_plan_invention(scenario_id)
 
+    # Authoritative volume (single source of truth) overrides the derived one.
+    if plan_volume is not None:
+        total_product_qty = plan_volume.total_items
+
     # 2. Global taxes from app_settings
     settings = get_app_settings()
     sales_tax = settings['sales_tax_percent'] / 100.0
@@ -264,11 +278,19 @@ def calculate_profit(
         eff_bpc_runs = bpc_max_runs if bpc_max_runs is not None else 1
         eff_bpc_id = user_bpc_id
 
+    # Authoritative volume (single source of truth) overrides the derived
+    # runs-per-copy. MUST sit AFTER the whole if/else, at function level.
+    if plan_volume is not None:
+        eff_bpc_runs = plan_volume.runs_per_copy
+
     # Invention flag: explicit arg > presence of invention params
     if is_invention_scenario is not None:
         eff_is_invention = is_invention_scenario
     else:
         eff_is_invention = invention_params is not None
+
+    if plan_volume is not None:
+        eff_is_invention = plan_volume.is_invention
 
     # 3.5 Root job cost: explicit override (live calc) > DB (property of job)
     if job_cost_per_job is not None:
@@ -292,14 +314,20 @@ def calculate_profit(
     # always run fully, no ceil-splitting). For live calculations without
     # a saved plan we fall back to ceil(total / (runs_per_copy * pq)).
     root_pq = _derive_root_product_quantity(plan, root_product_quantity)
+
     if plan is not None and plan.get('run_count'):
         jobs_root = int(plan['run_count'])
     elif eff_bpc_runs > 0:
         jobs_root = math.ceil(total_product_qty / (eff_bpc_runs * root_pq))
     else:
         jobs_root = 0
+
+    if plan_volume is not None:
+        jobs_root = plan_volume.jobs_root
+
     actual_runs_root = jobs_root * eff_bpc_runs
     cost_jobs_root = eff_root_job_cost * jobs_root
+
 
     log.debug(
         "report #%s root jobs: pq=%s jobs=%s actual_runs=%s "
@@ -347,14 +375,19 @@ def calculate_profit(
         except ValueError as exc:
             invention_error = str(exc)
             log.warning("report #%s invention failed: %s", report_id, exc)
+
         if virtual_bpc:
-            if invention_total_attempts is not None:
+            if plan_volume is not None and plan_volume.is_invention:
+                # Authoritative: attempts computed by derive_plan_volume
+                invention_attempts = max(0, int(plan_volume.attempts))
+            elif invention_total_attempts is not None:
                 # Editor model: attempts are spent up front
                 # (run_count of T1 BPC jobs × T1 max_runs)
                 invention_attempts = max(0, int(invention_total_attempts))
             elif virtual_bpc.runs > 0:
                 # Legacy: how many attempts cover the production volume
                 invention_attempts = math.ceil(total_product_qty / virtual_bpc.runs)
+
             # ALL attempts are spent, failed ones too
             cost_bpc = virtual_bpc.expected_cost * invention_attempts
             log.info(

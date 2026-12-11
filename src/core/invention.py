@@ -156,6 +156,73 @@ def compute_virtual_t2_bpc(
         datacores=list(datacores),
     )
 
+@dataclass(slots=True)
+class PlanVolume:
+    """Derived production volume of one plan (SINGLE SOURCE OF TRUTH).
+
+    T1/normal mode (virtual=None):
+        total_items   = run_count * runs_per_copy * product_quantity
+        jobs_root     = run_count
+        attempts      = 0
+    T2/invention mode (virtual set):
+        attempts      = run_count * t1_bpc_runs
+        t2_bpcs       = int(attempts * virtual.success_chance)   # floor, conservative
+        runs_per_copy = virtual.runs
+        me            = virtual.me
+        total_items   = t2_bpcs * runs_per_copy * product_quantity
+        jobs_root     = t2_bpcs
+    """
+    is_invention: bool
+    run_count: int
+    product_quantity: int
+    runs_per_copy: int
+    me: int
+    attempts: int
+    t2_bpcs: int
+    total_items: int
+    jobs_root: int
+    virtual: Optional[VirtualT2BPC] = None
+    success_chance: Optional[float] = None
+
+
+def derive_plan_volume(
+        *,
+        run_count: int,
+        product_quantity: int = 1,
+        bpc_max_runs: int = 1,
+        bpc_me: int = 0,
+        t1_bpc_runs: int = 0,
+        virtual: Optional[VirtualT2BPC] = None,
+) -> PlanVolume:
+    """Single source of truth for a plan's production volume (see PlanVolume).
+
+    Callers pass `virtual` (a computed invention result) for T2 plans and
+    omit it for normal (T1) plans.
+    """
+    run_count = max(0, int(run_count))
+    pq = max(1, int(product_quantity))
+
+    if virtual is not None:
+        attempts = run_count * max(1, int(t1_bpc_runs))
+        t2_bpcs = int(attempts * virtual.success_chance)  # floor, conservative
+        runs_per_copy = max(1, int(virtual.runs))
+        me = int(virtual.me)
+        total_items = t2_bpcs * runs_per_copy * pq
+        return PlanVolume(
+            is_invention=True, run_count=run_count, product_quantity=pq,
+            runs_per_copy=runs_per_copy, me=me, attempts=attempts,
+            t2_bpcs=t2_bpcs, total_items=total_items, jobs_root=t2_bpcs,
+            virtual=virtual, success_chance=virtual.success_chance,
+        )
+
+    runs_per_copy = max(1, int(bpc_max_runs))
+    me = int(bpc_me)
+    total_items = run_count * runs_per_copy * pq
+    return PlanVolume(
+        is_invention=False, run_count=run_count, product_quantity=pq,
+        runs_per_copy=runs_per_copy, me=me, attempts=0, t2_bpcs=0,
+        total_items=total_items, jobs_root=run_count,
+    )
 
 # ==========================================
 # DB access (thin layer over the pure calculation)

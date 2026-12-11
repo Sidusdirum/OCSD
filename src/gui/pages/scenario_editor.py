@@ -36,7 +36,7 @@ from src.core.bpc_management import (
 from src.core.blueprints import create_t2_plan_with_invention
 from src.core.tree_builder import build_scenario_tree
 from src.core.profit import calculate_profit
-from src.core.invention import calculate_invention_cost
+from src.core.invention import calculate_invention_cost, derive_plan_volume
 
 MARGIN = 24
 
@@ -380,24 +380,39 @@ class ScenarioEditorPage(QWidget):
             _debug(f"invention not computable: {exc}")
             return None
 
+    def _plan_volume(self):
+        """Single source of truth for the current form's production volume.
+
+        Returns a PlanVolume, or None in T2 mode when the invention cannot
+        be computed (no T1 BPC selected / chance <= 0).
+        """
+        run_count = self._parse_run_count()
+        pq = self._product_quantity()
+        if self._invention:
+            virtual = self._safe_virtual_t2()
+            if virtual is None:
+                return None
+            t1_runs = int(self._bpc_data.get('max_runs', 1) or 1)
+            return derive_plan_volume(
+                run_count=run_count, product_quantity=pq,
+                t1_bpc_runs=t1_runs, virtual=virtual)
+        return derive_plan_volume(
+            run_count=run_count, product_quantity=pq,
+            bpc_max_runs=int(self._bpc_data.get('max_runs', 1) or 1),
+            bpc_me=int(self._bpc_data.get('me_current', 0) or 0))
+
     def _invention_numbers(self):
-        """
-        Returns {"attempts", "chance", "t2_bpcs", "virtual"} or None when
-        the invention cannot be computed (no T1 BPC selected / chance <= 0).
-        """
+        """{attempts, chance, t2_bpcs, virtual} or None (not computable)."""
         if not self._invention:
             return None
-        virtual = self._safe_virtual_t2()
-        if virtual is None:
+        vol = self._plan_volume()
+        if vol is None:
             return None
-        t1_runs = int(self._bpc_data.get('max_runs', 1) or 1)
-        attempts = self._parse_run_count() * t1_runs
-        t2_bpcs = int(attempts * virtual.success_chance)   # floor: conservative
         return {
-            "attempts": attempts,
-            "chance": virtual.success_chance,
-            "t2_bpcs": t2_bpcs,
-            "virtual": virtual,
+            "attempts": vol.attempts,
+            "chance": vol.success_chance,
+            "t2_bpcs": vol.t2_bpcs,
+            "virtual": vol.virtual,
         }
 
     def _invention_input_nodes(self, nums):
@@ -465,34 +480,19 @@ class ScenarioEditorPage(QWidget):
         return nodes
 
     def _runs_per_copy(self) -> int:
-        """Runs per FULL launch of the production BPC.
-
-        T2 mode: the virtual T2 BPC (invention result); T1 mode: the BPC.
-        """
-        if self._invention:
-            nums = self._invention_numbers()
-            return nums["virtual"].runs if nums else 1
-        return int(self._bpc_data.get('max_runs', 1) or 1)
+        """Runs per FULL launch of the production BPC (via derive_plan_volume)."""
+        vol = self._plan_volume()
+        return vol.runs_per_copy if vol else 1
 
     def _effective_me(self) -> int:
-        """ME of the production BPC (virtual T2 BPC in T2 mode)."""
-        if self._invention:
-            nums = self._invention_numbers()
-            return nums["virtual"].me if nums else 0
-        return self._bpc_data.get('me_current', 0)
+        """ME of the production BPC (via derive_plan_volume)."""
+        vol = self._plan_volume()
+        return vol.me if vol else 0
 
     def _total_items(self) -> int:
-        """Derived production volume.
-
-        T1 mode: run_count × runs_per_copy × pq.
-        T2 mode: T2 BPCs from invention × virtual runs × pq.
-        """
-        if self._invention:
-            nums = self._invention_numbers()
-            if not nums:
-                return 0
-            return nums["t2_bpcs"] * nums["virtual"].runs * self._product_quantity()
-        return self._parse_run_count() * self._runs_per_copy() * self._product_quantity()
+        """Derived production volume (via derive_plan_volume)."""
+        vol = self._plan_volume()
+        return vol.total_items if vol else 0
 
     def _invention_override(self):
         """Invention params for calculate_profit (live calc before Save)."""
@@ -621,10 +621,13 @@ class ScenarioEditorPage(QWidget):
         self.lbl_invention_info.setText("")
 
         if not self.current_product_id:
+            self._update_form_labels()   # reset labels to T1 mode
             return
         info = get_invention_info_for_t2_product(self.current_product_id)
         if not info:
+            self._update_form_labels()   # not an invention product -> T1 mode
             return
+
         self._invention = info
         self.wid_invention.setVisible(True)
 
@@ -967,11 +970,16 @@ class ScenarioEditorPage(QWidget):
                     self.tree_view.setExpanded(child_index, True)
                     traverse(child, child_index)
 
-        # Iterate ALL top-level nodes, not only the first root.
+        # Iterate ALL top-level nodes; a collapsed outer branch (= buying it)
+        # must survive a reload, so respect the strategy at the top level too.
         for i, top_node in enumerate(self.tree_model.root_node.children):
             top_index = self.tree_model.index(i, 0, QModelIndex())
-            self.tree_view.setExpanded(top_index, True)
-            traverse(top_node, top_index)
+            typeid = top_node.data.get("typeid")
+            if strategy_map.get(typeid) is False:
+                self.tree_view.setExpanded(top_index, False)
+            else:
+                self.tree_view.setExpanded(top_index, True)
+                traverse(top_node, top_index)
 
     # ==========================================
     # Save / Delete
@@ -1199,17 +1207,11 @@ class ScenarioEditorPage(QWidget):
             if update_tree:
                 self._rebuild_visual_tree()
 
-            # Use saved run_count from DB when the scenario is saved
-            run_count = self._parse_run_count()
-            if self.current_scenario_id:
-                scenario_data = get_scenario_by_id(self.current_scenario_id)
-                if scenario_data:
-                    run_count = scenario_data.get('run_count', run_count)
-
-            nums = self._invention_numbers() if self._invention else None
+            # Single source of truth for the production volume (T1 and T2).
+            vol = self._plan_volume()
             inv_override = self._invention_override()
 
-            if self._invention and (nums is None or inv_override is None):
+            if vol is None or (self._invention and inv_override is None):
                 # T2 mode but invention not computable (no T1 selected / chance<=0)
                 err = "Select T1 BPC to calculate invention"
                 if self._current_t1_bp_typeid() is not None:
@@ -1220,20 +1222,11 @@ class ScenarioEditorPage(QWidget):
                 self.economy_widget.setVisible(True)
                 return
 
-            if self._invention:
-                # Production volume = whole invention output
-                v = nums["virtual"]
-                runs_per_copy = v.runs
-                me = v.me
-                total_qty = self._total_items()
-                jobs_root = nums["t2_bpcs"]
-                attempts = nums["attempts"]
-            else:
-                runs_per_copy = self._runs_per_copy()
-                me = self._effective_me()
-                total_qty = self._total_items()
-                jobs_root = run_count
-                attempts = None
+            runs_per_copy = vol.runs_per_copy
+            me = vol.me
+            total_qty = vol.total_items
+            jobs_root = vol.jobs_root
+            attempts = vol.attempts if vol.is_invention else None
 
             if total_qty < 1:
                 # Invention produced 0 T2 BPCs - nothing to manufacture
@@ -1269,6 +1262,7 @@ class ScenarioEditorPage(QWidget):
                 root_product_quantity=self._product_quantity(),
                 invention_params=inv_override,
                 invention_total_attempts=attempts,
+                plan_volume=vol,
             )
 
             product_name = report.product_name
@@ -1299,7 +1293,7 @@ class ScenarioEditorPage(QWidget):
                         <td align='right' style='color: #888888;'>
                             chance {report.invention_chance * 100:.1f}% |
                             attempts {report.invention_attempts} |
-                            T2 BPCs {nums['t2_bpcs']}
+                            T2 BPCs {vol.t2_bpcs}
                         </td>
                     </tr>
                     """
@@ -1351,6 +1345,7 @@ class ScenarioEditorPage(QWidget):
         except Exception as exc:
             self._is_updating_tree = False
             _debug(f"ERROR in _calculate_and_show_economy: {exc!r}")
+
 
     # ==========================================
     # Loading an existing scenario

@@ -199,3 +199,49 @@ def test_pool_ignores_inactive_plans(db):
     pool = aggregate_active_plans()
     assert pool.plans_count == 0
     assert p1 not in pool.plan_ids
+
+def test_pool_invention_full_volume_and_inputs(db):
+    """Regression: a T2 plan in the pool must use the FULL invention output
+    volume (not 1 item) and must list datacores in purchases."""
+    import src.db.db_manager as dbm
+    conn = sqlite3.connect(str(db))
+    conn.execute("INSERT INTO blueprints VALUES (500, 100)")
+    conn.execute("INSERT INTO blueprints VALUES (600, 100)")
+    conn.execute("INSERT INTO blueprint_activities VALUES (600, 'manufacturing', 300.0, 1)")
+    conn.execute("INSERT INTO blueprint_products VALUES (500, 'invention', 600, 10, 0.5)")
+    conn.execute("INSERT INTO blueprint_products VALUES (600, 'manufacturing', 888, 20, NULL)")
+    conn.execute("INSERT INTO blueprint_materials VALUES (600, 'manufacturing', 700, 2.0)")
+    conn.execute("INSERT INTO blueprint_materials VALUES (500, 'invention', 1001, 10.0)")
+    conn.execute("INSERT INTO blueprint_materials VALUES (500, 'invention', 1002, 5.0)")
+    conn.commit()
+    conn.close()
+
+    _seed_price(db, 700, max_buy=1.0)
+    _seed_price(db, 1001, max_buy=1.0)
+    _seed_price(db, 1002, max_buy=1.0)
+    _seed_price(db, 888, min_sell=1000.0)
+
+    pid = dbm.create_production_plan(
+        "T2 план", 888, 3, 600, "bpc", "manufacturing")
+    dbm.save_plan_invention(pid, {
+        "t1_bp_typeid": 500, "t1_bpc_runs": 10,
+        "t1_invention_job_cost_per_run": 0.0,
+        "t2_manufacturing_job_cost_per_run": 0.0,
+        "datacore_a_typeid": 1001, "datacore_a_qty": 10,
+        "datacore_b_typeid": 1002, "datacore_b_qty": 5,
+        "decryptor_typeid": None,
+        "t2_bp_typeid": 600, "t2_product_typeid": 888,
+    })
+    _activate(db, pid)
+
+    pool = aggregate_active_plans()
+    assert pool.plans_count == 1
+
+    # attempts = 3*10 = 30, chance 0.5 -> 15 T2 BPCs, virtual runs 10, pq 20
+    # total items = 15*10*20 = 3000; material 700: base 2, parent me=2,
+    # per_job = ceil(2*0.98*10) = 20, qty = 20 * 15 = 300
+    assert pool.purchases[700].qty == 300
+
+    # datacores are invention inputs -> must appear in purchases
+    assert 1001 in pool.purchases and pool.purchases[1001].qty == 10 * 30
+    assert 1002 in pool.purchases and pool.purchases[1002].qty == 5 * 30
