@@ -169,7 +169,7 @@ def test_pool_invention_aggregated(db):
     p1 = dbm.create_production_plan(
         "Инвент", 888, 1, 600, "bpc", "manufacturing")
     dbm.save_plan_invention(p1, {
-        "t1_bp_typeid": 500, "t1_bpc_runs": 1,
+        "t1_bp_typeid": 500, "t1_bpc_runs": 10,
         "t1_invention_job_cost_per_run": 0.0,
         "t2_manufacturing_job_cost_per_run": 0.0,
         "datacore_a_typeid": 1001, "datacore_a_qty": 10,
@@ -182,13 +182,15 @@ def test_pool_invention_aggregated(db):
     pool = aggregate_active_plans()
     inv = pool.inventions.get(600)
     assert inv is not None
-    # T2 BPC runs = 10; plan volume = run_count(1)*rps(default 1)*pq(20) = 20
-    # -> attempts = ceil(20/10) = 2
-    assert inv.attempts == 2
+    # New volume model (derive_plan_volume):
+    #   attempts = run_count(1) * t1_bpc_runs(10) = 10
+    #   t2_bpcs  = int(10 * 0.34) = 3  -> total_items = 3 * 10 * 20 = 600
+    assert inv.attempts == 10
     # chance = 0.34; cost per attempt = (10*100 + 5*200)/0.34 = 2000/0.34
-    assert inv.expected_cost == pytest.approx(2 * (2000.0 / 0.34))
+    # expected_cost = cost per attempt * ALL attempts
+    assert inv.expected_cost == pytest.approx(10 * (2000.0 / 0.34))
     # datacores: qty per attempt * attempts
-    assert inv.datacores == {1001: 20, 1002: 10}
+    assert inv.datacores == {1001: 100, 1002: 50}
 
 
 def test_pool_ignores_inactive_plans(db):
