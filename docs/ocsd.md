@@ -13,8 +13,16 @@
 production_plan + blueprint + plan_strategy + plan_invention. Модель объёма
 производства переведена на run_count (число полных запусков BPC); стоимость
 работ вынесена в отдельную таблицу production_job_costs. Живая верификация
-матемрики (T1 и T2) проведена декабрь 2026: базовые цепочки подтверждены на
+математики (T1 и T2) проведена декабрь 2026: базовые цепочки подтверждены на
 реальных данных; T2-инвент встроен в редактор планов (v0).
+
+Далее закрыты шаги 2–4 roadmap: update_production_plan (полное обновление
+плана, а не только создание), остаток PlanEditor (восстановление инвент-блока
+при загрузке, пул-переключатель, фиксы стратегии/сброса состояния) и
+Overview → PoolReport (рендер пула активных планов). Введён ЕДИНЫЙ ИСТОЧНИК
+ИСТИНЫ объёма плана — invention.derive_plan_volume (PlanVolume), общий для
+редактора, profit.py и агрегатора; это устранило расхождение чисел
+«редактор ↔ овервью».
 
 ## 2. Структура проекта
 
@@ -22,14 +30,16 @@ production_plan + blueprint + plan_strategy + plan_invention. Модель об�
     ├── main.py                      # Точка входа (PySide6)
     ├── assets/fonts/                # Roboto-Regular.ttf, Roboto-Medium.ttf
     ├── scripts/
-    │   ├── setup_sql.py             # Схема БД (новая модель;decryptors захардкожены)
+    │   ├── setup_sql.py             # Схема БД (новая модель; decryptors захардкожены)
     │   ├── setup_staticdata.py      # Загрузка SDE (JSONL → нормализованные таблицы)
     │   ├── setup_marketdata.py      # Загрузка цен Fuzzwork
     │   └── setup_icons.py           # Скачивание иконок EVE
-    ├── tests/                       # pytest: core-модули (~90 тестов)
+    ├── tests/                       # pytest: core-модули (~105 тестов)
     │   ├── test_db_manager.py
     │   ├── test_db_manager_step2.py
+    │   ├── test_db_manager_step3.py  # update_production_plan
     │   ├── test_invention.py
+    │   ├── test_plan_volume.py       # derive_plan_volume (единый источник)
     │   ├── test_tree_builder.py
     │   ├── test_tree_builder_nodes.py
     │   ├── test_profit.py
@@ -39,14 +49,17 @@ production_plan + blueprint + plan_strategy + plan_invention. Модель об�
     │   ├── test_job_costs.py
     │   └── test_debug_console.py
     ├── docs/
+    │   ├── handoff.md               # Передача контекста между чатами и агентами
+    │   ├── skills.md                # Роли, компетенции и правила совместной работы
     │   ├── ocsd.md                  # Этот файл (архитектура)
     │   └── refactoring.md           # План/статус рефакторинга, Known Issues
     ├── src/
     │   ├── core/
     │   │   ├── tree_builder.py      # Per-node дерево производства (+ цены узлов)
-    │   │   ├── invention.py         # Расчёт инвеента (чистые функции + БД-обёртка)
+    │   │   ├── invention.py         # Инвент: чистые функции + БД-обёртка;
+    │   │   │                        #   derive_plan_volume — единый источник объёма
     │   │   ├── profit.py            # Экономика плана (material/bpc/jobs/revenue)
-    │   │   ├── aggregate.py         # Пул активных планов → PoolReport
+    │   │   ├── aggregate.py         # Пул активных планов → PoolReport (invention-aware)
     │   │   ├── blueprints.py        # Менеджер пользовательских чертежей и планов
     │   │   └── bpc_management.py    # TRANSITIONAL: совместимый слой «сценарии»
     │   │                            #   (удаляется после перехода GUI на новый API)
@@ -60,7 +73,7 @@ production_plan + blueprint + plan_strategy + plan_invention. Модель об�
     │       ├── models/tree_model.py # QTreeView модель (5 колонок с ценами)
     │       ├── dialogs/new_bpc.py   # Создание BPC
     │       └── pages/
-    │           ├── overview.py      # Показывает планы (transitional)
+    │           ├── overview.py      # Пул-отчёт (PoolReport) + список планов
     │           └── scenario_editor.py # Редактор планов (per-plan UI, T1+T2)
     └── data/
         ├── sql/Blueprints.sqlite    # База данных
@@ -74,7 +87,7 @@ production_plan + blueprint + plan_strategy + plan_invention. Модель об�
 - item_categories (category_id, name), item_groups (group_id, category_id,
   name), items (typeid, name_en, name_ru, group_id). Иерархия
   items → group → category наполнена из SDE и проверена (48 категорий /
-  1611 групп / все items привязаны к группам) - может использоваться для
+  1611 групп / все items привязаны к группам) — может использоваться для
   классификации предметов (например, группы «Advanced components»).
 - regions, solar_systems.
 - blueprints (blueprint_typeid, max_production_limit).
@@ -105,7 +118,7 @@ PK (bp_typeid, kind), kind ∈ {bpo, bpc, reaction}:
 | quantity         | число копий (будущие параллельные линии; сейчас     |
 |                  | влияет только на bpc_shortage)                     |
 
-ВАЖНО: стоимость запуска работы здесь НЕ хранится - это свойство предмета
+ВАЖНО: стоимость запуска работы здесь НЕ хранится — это свойство предмета
 (работы), см. production_job_costs (3.4).
 
 Удаление защищено проверкой ссылок (find_blueprint_references: планы +
@@ -121,18 +134,22 @@ PK (bp_typeid, kind), kind ∈ {bpo, bpc, reaction}:
   blueprint_kind, activity ∈ {manufacturing, reaction},
   is_active = «план в пуле» (активных может быть много).
 - total_product_qty из схемы УДАЛЁН: объём вычисляется потребителями как
-  run_count × runs_per_copy × product_quantity.
-- ВНИМАНИЕ (T2-планы): run_count означает ПОЛНЫЕ ЗАПУЩИ T1 BPC - источника
+  run_count × runs_per_copy × product_quantity (единый источник —
+  derive_plan_volume, см. 4.7.2).
+- ВНИМАНИЕ (T2-планы): run_count означает ПОЛНЫЕ ЗАПУСКИ T1 BPC — источника
   инвента, а не запуски T2 (см. 4.7.1).
 - plan_strategy: {plan_id, typeid, produce_self} — стратегия закупок/производства.
 - plan_invention (1:1 с планом, только T2): t1_bp_typeid, t1_bpc_runs,
   t1_invention_job_cost_per_run, t2_manufacturing_job_cost_per_run,
   datacore_a/b (typeid+qty), decryptor_typeid, t2_bp_typeid, t2_product_typeid.
+  ВНИМАНИЕ: конкретный id пользовательского T1 BPC (user_bpcs.id) в схеме НЕ
+  хранится — при загрузке T2-плана T1 BPC подбирается по runs-per-copy (иначе
+  берётся первый доступный). Полное решение — колонка t1_bpc_id (отложено).
 - invention_skills: t1_bp_typeid → skill_bonus (заполняется вручную).
 - app_settings: одна строка — sales_tax_percent (2.5), broker_fee_percent (3.0).
   Налоги глобальны, не per-plan.
 - decryptors: 8 декрипторов (захардкожены в setup_sql.py; эталонные данные
-  перепроверены пользователем после инцидента рассинхрона - см. refactoring.md
+  перепроверены пользователем после инцидента рассинхрона — см. refactoring.md
   Known Issues 11). Будущее: импорт из SDE вместо хардкода.
 
 ### 3.4. Стоимость работ — таблица production_job_costs
@@ -205,7 +222,7 @@ buy_volume, sell_volume, buy_order_count, sell_order_count.
 
 ME и runs в per_job — параметры РОДИТЕЛЯ (определяют расход материала);
 для джобов самого узла — его собственные параметры.
-Legacy apply_scenario EVE-исключения МЕ не содержит (transitional-слой).
+Legacy apply_scenario EVE-исключения ME не содержит (transitional-слой).
 
 ### 4.3. Реакции
 
@@ -215,10 +232,10 @@ activity='reaction' (has_me=0), дети — сырьё рецепта (leaves, 
 
     raw_per_unit = recipe_raw_base / reaction_pq
     raw_need     = raw_per_unit × qty
-    raw_per_job  = ceil(raw_need / jobs)   # округление вверх - физично
+    raw_per_job  = ceil(raw_need / jobs)   # округление вверх — физично
 
 Реакция как корень плана (activity='reaction'): схема позволяет, но расчёт
-фактически BROKEN (build_scenario_tree возвращает пустое дерево) - требует
+фактически BROKEN (build_scenario_tree возвращает пустое дерево) — требует
 починки перед GUI-шагом. Стратегия развития реакций (пер-айтем vs пулинг в
 агрегации) зафиксирована в refactoring.md §5.
 
@@ -226,7 +243,8 @@ activity='reaction' (has_me=0), дети — сырьё рецепта (leaves, 
 
 plan_strategy: {typeid: produce_self}. В GUI — раскрытие/сворачивание ветки
 (раскрыта = производим, свёрнута = покупаем). До сохранения живёт в памяти
-(local_strategy). Состояние свёрнутости переживает перестроения дерева.
+(local_strategy). Состояние свёрнутости переживает перестроения дерева и
+восстанавливается по стратегии для ВСЕХ корней (в т.ч. top-level).
 
 ### 4.5. Цены в узлах дерева (display-колонки)
 
@@ -263,8 +281,8 @@ produce_price считается рекурсивно, нормализуетс�
 
     attempt_cost  = t1_invention_job_cost + Σ(dc_price × dc_qty) + decryptor_price
     expected_cost = attempt_cost / chance                    # за одну T2 BPC
-    attempts      = ceil(total_product_qty / t2_bpc_runs)
-    cost_bpc      = expected_cost × attempts                 # в себестоимости плана
+    attempts      = run_count × t1_bpc.max_runs              # T2-модель v0
+    cost_bpc      = expected_cost × attempts                 # все попытки, сгоревшие тоже
 
 Характеристики T2 BPC: runs = base_runs + dec_runs_mod, ME = 2 + me_mod,
 TE = 4 + te_mod (базовые 2/4 — уточнить при отладке).
@@ -279,13 +297,13 @@ refactoring.md §6):
 - «Invention run count» = полные запуски T1 BPC; каждый запуск выполняет
   t1_bpc.max_runs инвент-попыток;
 - попытки: attempts = run_count × t1_bpc.max_runs;
-- результат inventа: t2_bpcs = floor(attempts × chance) — консервативно
+- результат инвента: t2_bpcs = floor(attempts × chance) — консервативно
   («лучше увидеть меньшую маржу, чем большую»); остаток ёмкости T1 BPC
   отбрасывается (осознанно);
 - весь объём производства (дерево, материалы, выручка) считается на ВСЕ
   полученные T2 BPC: total_items = t2_bpcs × virtual_runs × pq;
   jobs_root = t2_bpcs;
-- виртуальный T2 BPC (runs/me/te из результа inventa с
+- виртуальный T2 BPC (runs/me/te из результата инвента с
   decryptor-модификаторами) — единственный источник параметров
   производственного дерева;
 - BPC cost = expected_cost × attempts — платятся ВСЕ попытки, включая
@@ -297,13 +315,45 @@ refactoring.md §6):
 
 Инвент-инпуты (датакоры + decryptor) отображаются в дереве как display-only
 узлы («<item> (invention input)», qty = на попытку × все попытки); в расчёт
-profits они НЕ входят — уже включены в BPC cost через attempt_cost.
+profit они НЕ входят — уже включены в BPC cost через attempt_cost.
 Отдельная строка «Invention job costs» в саммари сознательно отложена до шага
 «Инвент-детализация» (разбивка attempt_cost).
 
-Известные пробелы v0: сохранённый T2-план при загрузке не восстанавливает
-T1 BPC/decryptor из plan_invention; создание нового T1 BPC через комбо не
-автоселектит копию.
+Загрузка сохранённого T2-плана восстанавливает инвент-блок из plan_invention
+(T1 BPC по runs-per-copy, Decryptor, Invention/T2 job cost) — см. 6.
+
+#### 4.7.2. Единый источник объёма — derive_plan_volume (PlanVolume)
+
+Чтобы редактор, profit.py и агрегатор не расходились в числах, весь объём
+плана вычисляется ОДНОЙ чистой функцией invention.derive_plan_volume(...) →
+PlanVolume:
+
+    PlanVolume: is_invention, run_count, product_quantity, runs_per_copy, me,
+                attempts, t2_bpcs, total_items, jobs_root, virtual, success_chance
+
+    T1 (virtual=None):
+        total_items   = run_count × runs_per_copy × pq
+        jobs_root     = run_count
+        attempts      = 0
+
+    T2 (virtual задан):
+        attempts      = run_count × t1_bpc_runs
+        t2_bpcs       = int(attempts × chance)      # floor, консервативно
+        runs_per_copy = virtual.runs;  me = virtual.me
+        total_items   = t2_bpcs × runs_per_copy × pq
+        jobs_root     = t2_bpcs
+
+Потребители:
+- scenario_editor: _plan_volume() (None, если T2 невычислим) → питает
+  _invention_numbers / _runs_per_copy / _effective_me / _total_items /
+  _calculate_and_show_economy;
+- profit.calculate_profit(..., plan_volume=vol): при наличии plan_volume —
+  авторитетный объём, переопределяет total_product_qty / eff_bpc_runs /
+  eff_is_invention / jobs_root / invention attempts (иначе — legacy-путь);
+- aggregate._plan_context: строит PlanVolume для каждого активного плана.
+
+Правило: НИКТО, кроме derive_plan_volume, не выводит объём/попытки/jobs_root
+самостоятельно — это гарантирует совпадение редактора и овервью.
 
 ### 4.8. Себестоимость, выручка, прибыль
 
@@ -311,10 +361,10 @@ T1 BPC/decryptor из plan_invention; создание нового T1 BPC че�
                      (reaction-узлы НЕ покупаются — покупается их сырьё)
     cost_bpc       = корневой BPC: base_cost × jobs_root
                      (base_cost компонентов пока НЕ суммируется);
-                     для T2: expected_cost × attempts (все попытки inventa)
+                     для T2: expected_cost × attempts (все попытки инвента)
     cost_jobs      = job_cost(предмет) × jobs_root            # КОРЕНЬ
                    + Σ nodes: job_cost(продукт узла) × jobs_node
-                   ВАЖНО: множитель - ЧИСЛО ДЖОБОВ, не ранов!
+                   ВАЖНО: множитель — ЧИСЛО ДЖОБОВ, не ранов!
                    Job cost уже является ценой полного запуска.
     cost_total     = materials + bpc + jobs
 
@@ -327,18 +377,21 @@ total_items = run_count × runs_per_copy × product_quantity (вычисляет
 для T2 — см. 4.7.1). Налоги — из app_settings (глобально). Полные раны: если
 нужно меньше, чем даёт джоба — перебор остаётся «в никуда» (трекинга нет).
 
-Live-расчёт в редакторе передаёт в calculate_profit явные发明 override
-(invention_params, invention_total_attempts) — они имеют приоритет над
-данными сохранённого плана; без них (сохранённый T2-план) инвент-ветка молча
-пропускается.
+Live-расчёт в редакторе передаёт в calculate_profit авторитетный plan_volume
+(из _plan_volume) плюс явные инвент-override (invention_params,
+invention_total_attempts); plan_volume имеет приоритет над саморасчётом
+profit.py. Загруженный в редактор сохранённый T2-план считается по plan_volume
+формы.
 
 ### 4.9. Пул (aggregate.py)
 
 aggregate_active_plans() собирает все планы is_active=1 в PoolReport:
 суммы profit/revenue/cost (margin выводится из сумм), агрегированные закупки
 (qty/total_cost/avg_price), инвенты (attempts/expected_cost/datacores),
-джобы по активностям, per-plan отчёты. Объём каждого плана вычисляется
-через тот же run_count × runs_per_copy × pq.
+джобы по активностям, per-plan отчёты. Объём каждого плана вычисляется через
+derive_plan_volume (invention-aware: для T2 — полный выпуск инвента, а не 1
+изделие). Датакоры и декриптор инвент-планов добавляются в purchases (по
+max_buy_price), хотя в cost_materials они не входят — уже внутри BPC cost.
 
 ## 5. Логирование и отладка
 
@@ -352,7 +405,7 @@ aggregate_active_plans() собирает все планы is_active=1 в PoolR
   содержит все ключевые числа для сверки.
 - WORKFLOW верификации: создать план в GUI → раскрыть отладочную панель
   (уровень DEBUG) → скопировать лог → сверить арифметику.
-- Диагностика GUI-обязательна: слоты оборачиваются в try/except и логируют
+- Диагностика GUI обязательна: слоты оборачиваются в try/except и логируют
   ([editor] ...) — Qt глотает исключения иначе.
 
 ## 6. GUI: ключевые особенности
@@ -376,8 +429,22 @@ aggregate_active_plans() собирает все планы is_active=1 в PoolR
     T2) / Job cost («T2 job cost» в T2) / **Invention job cost** (только T2) /
     производные строки («→ attempts → T2 BPCs → items» в T2;
     «→ items will be produced» в T1).
+  - пул-переключатель: чекбокс «Include in pool» в строке с именем плана
+    (поле имени сужено, ширина строки сохранена); при Save → set_plan_active;
+  - загрузка сохранённого T2-плана восстанавливает инвент-блок из
+    plan_invention: T1 BPC (подбор по runs-per-copy), Decryptor,
+    Invention/T2 job cost;
+  - смена продукта сбрасывает загруженный план (имя → «New scenario»,
+    Delete неактивна, чекбокс снят): Save создаёт НОВЫЙ план, а не
+    перезатирает открытый;
+  - стратегия компонентов сохраняется и для T1-планов (set_component_strategy);
+  - свёрнутость ветвей (включая top-level) восстанавливается по стратегии.
 - Дерево: 5 колонок — Item / Quantity / Buy price / Sell price / Produce price
   (цены — за одну единицу, см. 4.5). UI на английском.
+- Overview: сверху карточки пула (сводка, закупки, инвент, работы) из
+  aggregate_active_plans(); ниже — все сохранённые планы по продуктам;
+  клик по имени плана открывает его в редакторе. Агрегация обёрнута в
+  try/except — сбой пула не роняет список планов.
 
 ## 7. Внешние источники
 
@@ -396,10 +463,10 @@ aggregate_active_plans() собирает все планы is_active=1 в PoolR
     2. python scripts/setup_staticdata.py
     3. python scripts/setup_marketdata.py
     4. python scripts/setup_icons.py        # опционально
-    5. python -m pytest tests/ -v           # smoke core-логики (~90 тестов)
+    5. python -m pytest tests/ -v           # smoke core-логики (~105 тестов)
     6. python main.py                       # GUI + отладочная панель
 
-ВАЖНО: setup_sql дропает ВСЕ таблицы (включая справочники/SDE) - после него
+ВАЖНО: setup_sql дропает ВСЕ таблицы (включая справочники/SDE) — после него
 обязательны шаги 2 и 3, иначе поиск «пустой».
 
 ## 9. Известные ограничения / Known Issues
@@ -413,22 +480,21 @@ aggregate_active_plans() собирает все планы is_active=1 в PoolR
 - Реакции работают как УЗЛЫ manufacturing-деревьев; реакция как корень
   плана BROKEN (пустое дерево) и ждёт починки расчёта + UI. Пер-айтем
   моделирование реакций не согласовано с реальностью (реальные запуски
-  оптковые на пул) - решение и план пулинга: refactoring.md §5.
+  оптовые на пул) — решение и план пулинга: refactoring.md §5.
 - Реакции не рекурсятся вглубь (сырьё реакций — листья).
 - cost_bpc: суммируется только корневой BPC; base_cost компонентов записан,
   но не включён в расчёт (дизайн сквозного учёта отложен — без булевых флагов).
 - Инвент — параметр плана, не узел дерева; разбивка attempt_cost на
   компоненты (invention job cost / датакоры / декриптор) не выведена отдельно
   (шаг «Инвент-детализация»).
-- Сохранённые T2-планы не перезагружают invent-блок из plan_invention
-  (пробел v0, закрытие — вместе с update_production_plan).
-- Редактор создаёт план только для manufacturing-корня; обновление
-  существующего плана ограничено job cost (нужен update_production_plan).
+- Конкретный id пользовательского T1 BPC не хранится в plan_invention —
+  при загрузке T2-плана T1 BPC подбирается по runs-per-copy (полное решение —
+  колонка t1_bpc_id, отложено).
 - Совместимый слой bpc_management («сценарии») — transitional, удаляется
   после перехода GUI на нативный API (blueprints.py / aggregate.py).
-- Формула шанса инвеента аддитивная и предварительная.
+- Формула шанса инвента аддитивная и предварительная.
 - Перебор при неполном заполнении джобы (и остаток T1 BPC после floor при
-  инвенте) остаётся «в никуда» (без трекинга) - консервативно осознанно.
+  инвенте) остаётся «в никуда» (без трекинга) — консервативно осознанно.
 - Декрипторы захардкожены в setup_sql; инцидент рассинхрона name↔typeid
   закрыт эталонными данными, защита — тест-эталон + будущий SDE-импорт
   (refactoring.md, фаза II roadmap).
@@ -436,16 +502,17 @@ aggregate_active_plans() собирает все планы is_active=1 в PoolR
 ## 10. Roadmap (следующие шаги)
 
 Полная последовательность, статус шагов и принятое решение по реакциям —
-в docs/refactoring.md (§9 Roadmap, §§4–6). Ближайшее (фаза I):
+в docs/refactoring.md (§9 Roadmap, §§4–6). Фаза I:
 
 1. ✅ Верификация ядра на живых данных (T1/T2) — выполнена декабрь 2026,
    продолжается точечно по мере находок.
-2. update_production_plan в db_manager (+ тесты) — полноценное обновление
-   плана + перезагрузка сохранённых T2-планов (invent-блок). ← СЛЕДУЮЩИЙ
-3. Остаток PlanEditor: восстановление invent-блока при загрузке,
-   пул-переключатель, known bugs стратегии.
-4. Overview → PoolReport (рендер aggregate_active_plans).
+2. ✅ update_production_plan в db_manager (+ тесты) — полное обновление плана
+   (run_count, label, привязка BPC), KeyError/ValueError/IntegrityError.
+3. ✅ Остаток PlanEditor: восстановление инвент-блока при загрузке,
+   пул-переключатель, фиксы стратегии (все корни) и сброса при смене продукта.
+4. ✅ Overview → PoolReport (рендер aggregate_active_plans).
 5. Пулинг реакций в агрегации (неттинг сырья, без склада) — мотивация §5.
+   ← СЛЕДУЮЩИЙ
 6. Экран Blueprints + редактируемый label BPC.
 7. Чистка: compat-слой, legacy set_active_plan, console_ui, apply_scenario.
 8. Реакции как корень плана (сначала починить расчёт).
@@ -455,5 +522,5 @@ aggregate_active_plans() собирает все планы is_active=1 в PoolR
 
 Фаза II (большой этап после рефакторинга): A) импорт SDE вместо хардкода
 справочников (декрипторы и др.) + тесты-эталоны; B) классификация
-T2-компонентов через иерархию items→groups→categories + invent-связи;
+T2-компонентов через иерархию items→groups→categories + инвент-связи;
 C) слои производства (реакции/рефайн/топливо) и склад — по решению §5.
