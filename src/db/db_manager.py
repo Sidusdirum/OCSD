@@ -700,6 +700,107 @@ def list_plans() -> List[Dict[str, Any]]:
         ).fetchall()
         return [dict(r) for r in rows]
 
+def update_production_plan(plan_id: int, **fields: Any) -> None:
+    """
+    Частично обновляет план производства по id.
+
+    Разрешённые поля (whitelist):
+        label, product_typeid, run_count,
+        blueprint_bp_typeid, blueprint_kind, activity, is_active.
+
+    Поведение:
+        * неизвестное поле или пустое/невалидное значение -> ValueError;
+        * плана с таким id нет -> KeyError;
+        * нарушение ограничений БД (например, дубликат label) -> ValueError.
+
+    Обновление атомарно: если хотя бы одно поле не проходит валидацию,
+    ни одно поле не записывается. Возвращает None; успех подтверждается
+    отсутствием исключения.
+    """
+    allowed = {
+        "label", "product_typeid", "run_count",
+        "blueprint_bp_typeid", "blueprint_kind", "activity", "is_active",
+    }
+
+    unknown = set(fields) - allowed
+    if unknown:
+        raise ValueError(
+            f"Недопустимые поля для обновления плана: {sorted(unknown)}. "
+            f"Разрешены: {sorted(allowed)}"
+        )
+    if not fields:
+        raise ValueError("Не передано ни одного поля для обновления.")
+
+    updates: Dict[str, Any] = {}
+
+    if "label" in fields:
+        label = fields["label"]
+        if not isinstance(label, str) or not label.strip():
+            raise ValueError(f"label должен быть непустой строкой, получено {label!r}")
+        updates["label"] = label.strip()
+
+    if "product_typeid" in fields:
+        value = fields["product_typeid"]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"product_typeid должен быть целым >= 1, получено {value!r}")
+        updates["product_typeid"] = value
+
+    if "run_count" in fields:
+        value = fields["run_count"]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"run_count должен быть целым >= 1, получено {value!r}")
+        updates["run_count"] = value
+
+    if "blueprint_bp_typeid" in fields:
+        value = fields["blueprint_bp_typeid"]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"blueprint_bp_typeid должен быть целым >= 1, получено {value!r}")
+        updates["blueprint_bp_typeid"] = value
+
+    if "blueprint_kind" in fields:
+        value = fields["blueprint_kind"]
+        if value not in VALID_BLUEPRINT_KINDS:
+            raise ValueError(
+                f"Недопустимый blueprint_kind: {value!r}. "
+                f"Ожидается одно из {VALID_BLUEPRINT_KINDS}"
+            )
+        updates["blueprint_kind"] = value
+
+    if "activity" in fields:
+        value = fields["activity"]
+        if value not in VALID_PLAN_ACTIVITIES:
+            raise ValueError(
+                f"Недопустимый activity: {value!r}. "
+                f"Ожидается одно из {VALID_PLAN_ACTIVITIES}"
+            )
+        updates["activity"] = value
+
+    if "is_active" in fields:
+        value = fields["is_active"]
+        if isinstance(value, bool):
+            updates["is_active"] = 1 if value else 0
+        elif isinstance(value, int) and value in (0, 1):
+            updates["is_active"] = value
+        else:
+            raise ValueError(f"is_active должен быть bool или 0/1, получено {value!r}")
+
+    set_clause = ", ".join(f"{key} = ?" for key in updates)
+    values = [*updates.values(), plan_id]
+
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM production_plan WHERE id = ?", (plan_id,)
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"План с id={plan_id} не найден.")
+        try:
+            conn.execute(
+                f"UPDATE production_plan SET {set_clause} WHERE id = ?", values
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError(
+                f"Не удалось обновить план {plan_id}: {exc}"
+            ) from exc
 
 # --- 8.1 Пул: is_active = «план включён в пул» (активных может быть много) ---
 

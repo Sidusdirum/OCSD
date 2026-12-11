@@ -93,13 +93,13 @@ def test_apply_scenario_quantities():
 # ==========================================
 # build_scenario_tree: цены в узлах
 # ==========================================
-# Семантика (согласована с profit.py default):
-#   buy  = max_buy_price × qty   (закупка)
-#   sell = min_sell_price × qty  (продажа)
-#   produce = сырьё по max_buy_price, рекурсивно
+# Семантика (согласована с profit.py default), цены — ЗА ОДНУ ЕДИНИЦУ (display-only):
+#   buy  = max_buy_price        (закупка за единицу)
+#   sell = min_sell_price       (продажа за единицу)
+#   produce = себестоимость за единицу (сырьё по max_buy_price, рекурсивно)
 
 def test_tree_prices_single_level(db):
-    """Дерево из сырья: buy = max_buy×qty, sell = min_sell×qty."""
+    """Дерево из сырья: buy/sell — за единицу (max_buy / min_sell)."""
     _seed_sde(db)
     _seed_price(db, 111, min_sell=100.0, max_buy=90.0)
 
@@ -110,10 +110,10 @@ def test_tree_prices_single_level(db):
     assert node["typeid"] == 111
     assert node["qty"] == 50
 
-    assert node["buy_price"] == pytest.approx(90.0 * 50)    # 4500 — закупка
-    assert node["sell_price"] == pytest.approx(100.0 * 50)  # 5000 — продажа
+    assert node["buy_price"] == pytest.approx(90.0)    # 90 за единицу
+    assert node["sell_price"] == pytest.approx(100.0)  # 100 за единицу
     # сырьё «производим» (children нет) → produce_unit_cost = max_buy = 90
-    assert node["produce_price"] == pytest.approx(90.0 * 50)
+    assert node["produce_price"] == pytest.approx(90.0)
 
 
 def test_tree_prices_two_levels(db):
@@ -132,13 +132,13 @@ def test_tree_prices_two_levels(db):
     # у компонента нет рыночных цен (мы его производим) → buy/sell пустые
     assert "buy_price" not in comp
     assert "sell_price" not in comp
-    # produce_unit_cost(700) = (90×5) / pq(10) = 45 → produce_price = 45×200
-    assert comp["produce_price"] == pytest.approx(45.0 * 200)
+    # produce_unit_cost(700) = (90×5) / pq(10) = 45 → produce_price = 45 за единицу
+    assert comp["produce_price"] == pytest.approx(45.0)
 
-    # вложенный сырьевой узел: buy = max_buy × qty
+    # вложенный сырьевой узел: buy — за единицу
     raw = comp["children"][0]
     assert raw["typeid"] == 111
-    assert raw["buy_price"] == pytest.approx(90.0 * raw["qty"])
+    assert raw["buy_price"] == pytest.approx(90.0)
 
 
 def test_tree_prices_missing(db):
@@ -162,12 +162,12 @@ def test_tree_strategy_buy_nodes(db):
     )
     node = tree[0]
     assert node["produce"] is False
-    assert node["buy_price"] == pytest.approx(90.0 * node["qty"])
+    assert node["buy_price"] == pytest.approx(90.0)
     assert "produce_price" not in node
 
 
 def test_tree_prices_consistent_with_profit(db):
-    """Цены дерева согласованы с profit.py: закупка сырья = cost_materials."""
+    """Дерево: buy за единицу; profit.cost_materials = закупка на весь объём."""
     _seed_sde(db)
     _seed_price(db, 111, min_sell=100.0, max_buy=90.0)
 
@@ -181,5 +181,5 @@ def test_tree_prices_consistent_with_profit(db):
     # в default-режиме закупка (side="sell") = max_buy_price → 90 × qty сырья
     expected_materials = 90.0 * tree[0]["qty"]
     assert report.cost_materials == pytest.approx(expected_materials)
-    # и это ровно то, что показывает колонка Buy в дереве
-    assert report.cost_materials == pytest.approx(tree[0]["buy_price"])
+    # колонка Buy в дереве — ЗА ЕДИНИЦУ (display-only): равна unit max_buy
+    assert tree[0]["buy_price"] == pytest.approx(90.0)

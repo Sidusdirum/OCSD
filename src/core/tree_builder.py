@@ -460,9 +460,9 @@ def build_production_tree(
 # ==========================================
 # Prices in tree nodes (Step 5.1)
 # ==========================================
-# buy_price     = max_buy_price * qty   (purchase via buy order)
-# sell_price    = min_sell_price * qty  (instant sale revenue)
-# produce_price = raw-material cost of producing the qty
+# buy_price     = max_buy_price        (purchase, per unit — display-only)
+# sell_price    = min_sell_price       (instant sale revenue, per unit)
+# produce_price = raw-material cost per unit
 #                 (raw materials bought at max_buy_price; ME not included -
 #                  approximate display value, exact cost is in profit summary)
 # Missing price -> field absent (model shows an empty cell).

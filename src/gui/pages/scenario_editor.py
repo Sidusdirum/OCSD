@@ -15,10 +15,13 @@ from src.db.db_manager import (
     get_item_name,
     get_job_cost,
     set_job_cost,
+    update_production_plan,
     get_invention_info_for_t2_product,
     get_materials_for_blueprint,
     get_invention_skill_bonus,
     list_decryptors,
+    save_plan_invention,
+    get_plan_invention,
 )
 from src.db.market import get_prices_bulk
 from src.core.bpc_management import (
@@ -322,6 +325,26 @@ class ScenarioEditorPage(QWidget):
         """T1 BPC selected in the single BPC combo (T2 mode), or None."""
         data = self.combo_bpc.currentData()
         return data['bp_typeid'] if isinstance(data, dict) else None
+
+    def _select_t1_bpc(self, t1_runs=None):
+        """Selects a T1 BPC in the combo when loading a saved T2 plan:
+        best match by runs-per-copy, otherwise the first available T1 BPC.
+        Falls back to the placeholder if there are no T1 BPCs."""
+        target = None
+        fallback = None
+        for i in range(self.combo_bpc.count()):
+            data = self.combo_bpc.itemData(i)
+            if not isinstance(data, dict):
+                continue
+            if fallback is None:
+                fallback = i
+            if t1_runs is not None and int(data.get('max_runs', 0) or 0) == int(t1_runs):
+                target = i
+                break
+        if target is None:
+            target = fallback
+        self.combo_bpc.setCurrentIndex(target if target is not None else 0)
+
 
     def _parse_inv_job_cost(self) -> float:
         try:
@@ -962,7 +985,7 @@ class ScenarioEditorPage(QWidget):
         try:
             if self._invention:
                 # --- T2 plan with invention block ---
-                # NOTE: run_count here = full launches of the T1 BPC.
+                # run_count here = full launches of the T1 BPC.
                 t1_bp = self._current_t1_bp_typeid()
                 if t1_bp is None:
                     QMessageBox.warning(
@@ -994,26 +1017,45 @@ class ScenarioEditorPage(QWidget):
                     "t2_product_typeid": self.current_product_id,
                 }
 
-                new_id = create_t2_plan_with_invention(
-                    label=label,
-                    t2_product_typeid=self.current_product_id,
-                    t2_bp_typeid=inv['t2_bp_typeid'],
-                    run_count=run_count,
-                    invention_params=inv_params,
-                )
-                self.current_scenario_id = new_id
-                self.btn_delete.setEnabled(True)
-                self.input_scenario_name.setReadOnly(True)
+                if self.current_scenario_id is None:
+                    # New T2 plan: create plan + invention block.
+                    new_id = create_t2_plan_with_invention(
+                        label=label,
+                        t2_product_typeid=self.current_product_id,
+                        t2_bp_typeid=inv['t2_bp_typeid'],
+                        run_count=run_count,
+                        invention_params=inv_params,
+                    )
+                    self.current_scenario_id = new_id
+                    self.btn_delete.setEnabled(True)
+                    _debug(f"T2 plan #{new_id} created")
+                    message = (
+                        f"T2 plan created with invention (ID: {new_id}).\n"
+                        f"Will produce {self._total_items():,} items."
+                    )
+                else:
+                    # Existing T2 plan: UPDATE (never create a duplicate).
+                    update_production_plan(
+                        self.current_scenario_id,
+                        run_count=run_count,
+                        label=label,
+                    )
+                    save_plan_invention(self.current_scenario_id, inv_params)
+                    _debug(
+                        f"T2 plan #{self.current_scenario_id} updated: "
+                        f"run_count={run_count}"
+                    )
+                    message = (
+                        f"T2 plan #{self.current_scenario_id} updated.\n"
+                        f"Will produce {self._total_items():,} items."
+                    )
 
                 # Save local strategy to DB
                 for tid, produce in self.local_strategy.items():
                     set_component_strategy(self.current_scenario_id, tid, produce)
 
-                QMessageBox.information(
-                    self, "Success",
-                    f"T2 plan created with invention (ID: {new_id}).\n"
-                    f"Will produce {self._total_items():,} items."
-                )
+                QMessageBox.information(self, "Success", message)
+
             elif self.current_scenario_id is None:
                 new_id = create_scenario(
                     bp_typeid=self.current_bp_typeid,
@@ -1024,7 +1066,7 @@ class ScenarioEditorPage(QWidget):
                 )
                 self.current_scenario_id = new_id
                 self.btn_delete.setEnabled(True)
-                self.input_scenario_name.setReadOnly(True)
+                self.input_scenario_name.setReadOnly(False)
 
                 # Save local strategy to DB
                 for tid, produce in self.local_strategy.items():
@@ -1036,8 +1078,24 @@ class ScenarioEditorPage(QWidget):
                     f"Will produce {self._total_items():,} items."
                 )
             else:
-                # Existing scenario: update the item's job cost
+                # Existing plan: Save must UPDATE, not only create.
+                # - job cost is an item property (production_job_costs);
+                # - run_count / label are production_plan fields.
                 set_job_cost(self.current_product_id, job_cost)
+                update_production_plan(
+                    self.current_scenario_id,
+                    run_count=run_count,
+                    label=label,
+                )
+                _debug(
+                    f"plan #{self.current_scenario_id} updated: "
+                    f"run_count={run_count}, job_cost={job_cost:.2f}"
+                )
+                QMessageBox.information(
+                    self, "Success",
+                    f"Scenario #{self.current_scenario_id} updated.\n"
+                    f"Will produce {self._total_items():,} items."
+                )
 
             self._rebuild_visual_tree()
             self._calculate_and_show_economy(update_tree=False)
@@ -1275,7 +1333,7 @@ class ScenarioEditorPage(QWidget):
 
         self.current_scenario_id = scenario_id
         self.btn_delete.setEnabled(True)
-        self.input_scenario_name.setReadOnly(True)
+        self.input_scenario_name.setReadOnly(False)
         self.input_scenario_name.setText(scenario['label'])
 
         # Load strategy from DB into local state
@@ -1294,7 +1352,27 @@ class ScenarioEditorPage(QWidget):
             self._detect_invention()
             self._load_bpcs_for_product()
 
-            if scenario['user_bpc_id']:
+            if self._invention:
+                # Restore the invention block saved in plan_invention.
+                inv = get_plan_invention(scenario_id)
+                if inv:
+                    # 1) Decryptor
+                    dec = inv.get('decryptor_typeid')
+                    if dec is not None:
+                        for i in range(self.combo_decryptor.count()):
+                            if self.combo_decryptor.itemData(i) == dec:
+                                self.combo_decryptor.setCurrentIndex(i)
+                                break
+                    # 2) Invention job cost + T2 job cost
+                    self.input_inv_job_cost.setText(
+                        f"{inv.get('t1_invention_job_cost_per_run', 0.0):.2f}"
+                    )
+                    self.input_cost.setText(
+                        f"{inv.get('t2_manufacturing_job_cost_per_run', 0.0):.2f}"
+                    )
+                    # 3) T1 BPC (match by runs-per-copy, else first available)
+                    self._select_t1_bpc(inv.get('t1_bpc_runs'))
+            elif scenario['user_bpc_id']:
                 for i in range(self.combo_bpc.count()):
                     data = self.combo_bpc.itemData(i)
                     if isinstance(data, dict) and data['id'] == scenario['user_bpc_id']:

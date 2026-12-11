@@ -343,7 +343,7 @@ def test_profit_invention_with_decryptor(db):
     _seed_invention_sde(db)
     _seed_price(db, 1001, min_sell=100.0)
     _seed_price(db, 1002, min_sell=200.0)
-    _seed_price(db, 34201, min_sell=1000.0)  # Augmentation
+    _seed_price(db, 34203, min_sell=1000.0) # Augmentation
     _seed_price(db, 888, min_sell=5000.0)
 
     plan_id = dbm.create_production_plan(
@@ -356,7 +356,7 @@ def test_profit_invention_with_decryptor(db):
         "t2_manufacturing_job_cost_per_run": 0.0,
         "datacore_a_typeid": 1001, "datacore_a_qty": 10,
         "datacore_b_typeid": 1002, "datacore_b_qty": 5,
-        "decryptor_typeid": 34201,
+        "decryptor_typeid": 34203,
         "t2_bp_typeid": 600, "t2_product_typeid": 888,
     })
 
