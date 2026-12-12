@@ -220,7 +220,21 @@ scenario_invention, а также total_product_qty из production_plan.
 - закрыл баг «T2-компоненты в овервью считались на 1 изделие»;
 - тесты: tests/test_plan_volume.py.
 
-### 🔄 Остаток фазы I — см. Roadmap §9 (следующий шаг: 5, пулинг реакций).
+### ✅ Шаг 5 (roadmap). Пулинг реакций в агрегации
+- aggregate.py: после слияния планов _walk_reaction_nodes собирает
+  потребность reaction-узлов по typeid продукта и их сырьё;
+  _apply_reaction_pooling строит ОДИН батч на продукт (jobs = ceil(demand/pq)),
+  неттит сырьё (та же физичная формула, что в tree_builder), вычитает per-plan
+  вклад сырья из purchases и добавляет батч; дельта сырья + fee reaction-джобы
+  (get_job_cost по продукту реакции, по умолчанию 0) корректируют
+  cost_total/profit пула;
+- PoolReport.reactions (PoolReaction: demand_qty/jobs/raw_materials), джобы
+  'reaction' в pool.jobs; per-plan отчёты не трогаются;
+- выбор рецепта при нескольких BP на продукт — reactions[0] (гард §5, как в
+  tree_builder); тесты: tests/test_aggregate_reactions.py (4 теста);
+- статус: реализовано, полный прогон зелёный (114); ожидает приёмку.
+
+### 🔄 Остаток фазы I — см. Roadmap §9 (следующий шаг: 6, экран Blueprints).
 
 ---
 
@@ -496,14 +510,14 @@ categories непустая) — ловит рассинхрон данных а
    стратегии, запись стратегии в T1-ветке Save).
 4. ✅ Overview → PoolReport: рендер aggregate_active_plans (сводка пула +
    секции purchases/inventions/jobs + per-plan profit в строках планов).
-5. Пулинг реакций в агрегации (без склада): собрать потребность всех
+5. ✅ Пулинг реакций в агрегации (без склада): собрать потребность всех
    reaction-узлов активных планов по typeid продукта реакции, построить ОДИН
    общий запуск на пул (qty = сумма, jobs = ceil(total/pq)), сырьё таких
    реакций неттить между планами перед расчётом закупок; учесть в PoolReport.
    Ловит основную часть экономической ошибки агрегации (двойной учёт сырья)
    без изменения структуры деревьев и без таблицы склада. Мотивация — §5.
-   ← СЛЕДУЮЩИЙ
-6. Экран Blueprints (bpsm.*) + редактируемый label BPC.
+   Реализовано (aggregate.py + tests/test_aggregate_reactions.py); ждёт приёмки.
+6. ← СЛЕДУЮЩИЙ. Экран Blueprints (bpsm.*) + редактируемый label BPC.
 7. Чистка: удалить compat-слой bpc_management, legacy set_active_plan,
    console_ui, apply_scenario; проверить отсутствие обращений к старым именам.
 8. Реакции как корень плана: сначала починить расчёт (сейчас даёт пустое

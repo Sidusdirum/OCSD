@@ -388,10 +388,21 @@ profit.py. Загруженный в редактор сохранённый T2-
 aggregate_active_plans() собирает все планы is_active=1 в PoolReport:
 суммы profit/revenue/cost (margin выводится из сумм), агрегированные закупки
 (qty/total_cost/avg_price), инвенты (attempts/expected_cost/datacores),
-джобы по активностям, per-plan отчёты. Объём каждого плана вычисляется через
+реакции (пул-батчи), джобы по активностям, per-plan отчёты. Объём каждого плана вычисляется через
 derive_plan_volume (invention-aware: для T2 — полный выпуск инвента, а не 1
 изделие). Датакоры и декриптор инвент-планов добавляются в purchases (по
 max_buy_price), хотя в cost_materials они не входят — уже внутри BPC cost.
+
+Пулинг реакций (шаг 5): после слияния планов reaction-узлы объединяются
+в ОДИН пул-батч на продукт реакции (jobs = ceil(total_demand / pq)). Сырьё
+батча неттится и ЗАМЕНЯЕТ per-plan закупки сырья реакций в purchases пула;
+cost_total/profit пула корректируются на дельту (экономия сырья поднимает
+profit пула выше суммы per-plan отчётов). Fee reaction-джобы
+(production_job_costs по продукту реакции) начисляется на гранулярности
+батча (по умолчанию 0 — поведение не меняется). Per-plan отчёты не
+трогаются (standalone-взгляд). PoolReport.reactions: PoolReaction
+(typeid, demand_qty, jobs, raw_materials). Тесты:
+tests/test_aggregate_reactions.py.
 
 ## 5. Логирование и отладка
 

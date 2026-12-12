@@ -15,8 +15,21 @@ so the factory knows it must buy them.
 
 Margin is DERIVED from summed totals (profit / revenue_net), not summed
 per-plan margins (summing margins is meaningless).
+
+Reaction pooling (roadmap step 5): per-plan trees expand every reaction
+node separately, each with its own ceil-rounding waste. After all plans
+are merged, reactions are POOLED: one batch per reaction product is built
+for the whole pool (jobs = ceil(total_demand / product_quantity)), its
+raw materials are netted and REPLACE the per-plan reaction raw-material
+purchases in the pool view. Pool cost/profit are adjusted by the resulting
+material-cost delta (pooling saves raw materials -> pool profit rises
+above the per-plan sum). Per-plan reports stay untouched: they remain the
+standalone per-plan view. Reaction job fees (production_job_costs, keyed
+by the produced item) are charged on the POOL batch granularity; the
+default fee is 0, so behavior is unchanged until fees are configured.
 """
 import logging
+import math
 from dataclasses import dataclass, field
 from typing import List, Dict, Any
 
@@ -28,6 +41,7 @@ from src.db.db_manager import (
     get_plan_invention,
     get_job_cost,
     get_item_name,
+    get_reaction_products_for_materials,
 )
 from src.db.market import DEFAULT_REGION_ID, get_prices_bulk
 from src.core.tree_builder import build_scenario_tree
@@ -62,6 +76,17 @@ class PoolJobGroup:
 
 
 @dataclass
+class PoolReaction:
+    """One pooled reaction batch for the whole production pool."""
+    typeid: int
+    name: str = ""
+    demand_qty: int = 0        # summed demand of all plans for this product
+    jobs: int = 0              # pool batch jobs = ceil(demand / product_quantity)
+    # {raw_typeid: netted qty} — raw materials this batch must buy
+    raw_materials: Dict[int, int] = field(default_factory=dict)
+
+
+@dataclass
 class PoolReport:
     plan_ids: List[int] = field(default_factory=list)
     plans_count: int = 0
@@ -71,6 +96,7 @@ class PoolReport:
     margin_percent: float = 0.0
     purchases: Dict[int, PoolPurchase] = field(default_factory=dict)
     inventions: Dict[int, PoolInvention] = field(default_factory=dict)
+    reactions: Dict[int, PoolReaction] = field(default_factory=dict)
     jobs: Dict[str, PoolJobGroup] = field(default_factory=dict)
     reports: Dict[int, ProfitReport] = field(default_factory=dict)
 
@@ -223,6 +249,150 @@ def _add_invention_purchases(
 
 
 # ==========================================
+# Reaction pooling (roadmap step 5)
+# ==========================================
+
+def _walk_reaction_nodes(
+        tree: List[Dict[str, Any]],
+        demand: Dict[int, int],
+        raw_qty: Dict[int, int],
+) -> None:
+    """
+    Collects, over one plan tree:
+      demand:  {reaction_product_typeid: qty} — demand of reaction nodes;
+      raw_qty: {raw_typeid: qty} — raw-material consumption under them.
+
+    A reaction node is activity='reaction' with produce=True and no own
+    blueprint (tree_builder expands it only in that case); its children
+    are purchased raw leaves (produce=False, no deep recursion).
+    """
+    def walk(nodes: List[Dict[str, Any]]) -> None:
+        for n in nodes:
+            if (n.get("activity") == "reaction" and n.get("produce")
+                    and not n.get("has_own_bp")):
+                tid = n.get("typeid")
+                if tid is not None:
+                    demand[tid] = demand.get(tid, 0) + (n.get("qty") or 0)
+                for ch in n.get("children", []):
+                    ct = ch.get("typeid")
+                    if ct is not None and not ch.get("produce"):
+                        raw_qty[ct] = raw_qty.get(ct, 0) + (ch.get("qty") or 0)
+            walk(n.get("children", []))
+
+    walk(tree)
+
+
+def _reaction_recipe(product_tid: int):
+    """
+    Recipe that PRODUCES product_tid (same lookup as tree_builder:
+    get_reaction_products_for_materials; with several recipes the first
+    one is picked — known guard, refactoring.md section 5).
+
+    Returns (recipe_bp, product_quantity, {raw_typeid: qty_per_bp}) or None.
+    """
+    rows = get_reaction_products_for_materials([product_tid])
+    if not rows:
+        return None
+    raws = {r["material_typeid"]: r["material_quantity_per_bp"] for r in rows}
+    return rows[0]["blueprint_typeid"], (rows[0]["product_quantity"] or 1), raws
+
+
+def _apply_reaction_pooling(
+        pool: PoolReport,
+        demand: Dict[int, int],
+        per_plan_raw: Dict[int, int],
+        region_id: int,
+) -> None:
+    """
+    Pools reaction batches across all active plans.
+
+    Instead of the sum of per-plan reaction expansions (each with its own
+    ceil-rounding waste), ONE batch per reaction product is built:
+        jobs = ceil(total_demand / product_quantity)
+    and its raw materials are netted before purchases:
+      - per-plan reaction raw-material qty is removed from purchases;
+      - netted batch raw qty is added (same physical formula as
+        tree_builder: per_job = ceil(per_unit * demand / jobs),
+        qty = per_job * jobs);
+      - pool cost_total/profit are adjusted by the material-cost delta;
+      - reaction job fee (production_job_costs, keyed by product) is
+        charged on the pool batch (0 by default = unchanged behavior).
+
+    Per-plan reports are intentionally NOT touched.
+    """
+    if not demand:
+        return
+
+    # unit prices for all reaction raw materials (max_buy side, default mode)
+    raw_ids = list(per_plan_raw.keys())
+    prices = get_prices_bulk(raw_ids, region_id) if raw_ids else {}
+
+    def unit_of(tid: int) -> float:
+        p = prices.get(tid)
+        return float(p.get("max_buy_price") or 0.0) if p else 0.0
+
+    # --- 1. remove per-plan reaction raw-material purchases from the pool
+    per_plan_raw_cost = 0.0
+    for tid, qty in per_plan_raw.items():
+        unit = unit_of(tid)
+        per_plan_raw_cost += qty * unit
+        p = pool.purchases.get(tid)
+        if p is not None:
+            p.qty -= qty
+            p.total_cost -= qty * unit
+            if p.qty <= 0:
+                del pool.purchases[tid]
+
+    # --- 2. build one pool batch per reaction product
+    pool_raw_cost = 0.0
+    fee_total = 0.0
+    for tid, need in sorted(demand.items()):
+        recipe = _reaction_recipe(tid)
+        if recipe is None:
+            log.warning(
+                "reaction pooling: no recipe produces %s - skipped", tid)
+            continue
+        _r_bp, r_pq, raws = recipe
+        jobs = max(1, math.ceil(need / r_pq))
+
+        batch_raw: Dict[int, int] = {}
+        for raw_id, raw_base in raws.items():
+            per_unit = raw_base / r_pq
+            exact = per_unit * need
+            per_job = math.ceil(exact / jobs)
+            qty = per_job * jobs
+            batch_raw[raw_id] = qty
+            pool_raw_cost += qty * unit_of(raw_id)
+            _add_purchase(pool, raw_id, qty, unit_of(raw_id))
+
+        fee_cost = get_job_cost(tid) * jobs
+        fee_total += fee_cost
+        _merge_jobs(pool, "reaction", jobs, fee_cost)
+
+        pool.reactions[tid] = PoolReaction(
+            typeid=tid,
+            name=get_item_name(tid),
+            demand_qty=need,
+            jobs=jobs,
+            raw_materials=batch_raw,
+        )
+        log.info(
+            "reaction pooled: product=%s demand=%s pq=%s -> jobs=%s raw=%s",
+            tid, need, r_pq, jobs, batch_raw,
+        )
+
+    # --- 3. pool totals: raw-material delta + reaction job fees
+    delta = (pool_raw_cost + fee_total) - per_plan_raw_cost
+    pool.cost_total += delta
+    pool.profit -= delta
+    log.info(
+        "reaction pooling done: per-plan raw+fee=%.2f -> pooled=%.2f "
+        "(delta %+.2f)", per_plan_raw_cost,
+        pool_raw_cost + fee_total, delta,
+    )
+
+
+# ==========================================
 # Public API
 # ==========================================
 
@@ -231,11 +401,15 @@ def aggregate_active_plans(
 ) -> PoolReport:
     """
     Builds the pool report: all plans with is_active=1, summed into a
-    factory-wide view (purchases, inventions, jobs by activity).
+    factory-wide view (purchases, inventions, reactions, jobs by activity).
     """
     pool = PoolReport()
 
     plans = get_pool_plans()
+
+    # reaction pooling inputs (roadmap step 5)
+    reaction_demand: Dict[int, int] = {}
+    reaction_raw: Dict[int, int] = {}
 
     for plan in plans:
         ctx = _plan_context(plan, region_id)
@@ -295,6 +469,12 @@ def aggregate_active_plans(
         _merge_jobs(pool, activity, root_runs, root_cost)
         for act, (runs, cost) in _node_jobs(tree).items():
             _merge_jobs(pool, act, runs, cost)
+
+        # --- reaction pooling inputs ---
+        _walk_reaction_nodes(tree, reaction_demand, reaction_raw)
+
+    # --- reaction pooling: one batch per reaction product for the pool ---
+    _apply_reaction_pooling(pool, reaction_demand, reaction_raw, region_id)
 
     pool.plans_count = len(pool.plan_ids)
 
