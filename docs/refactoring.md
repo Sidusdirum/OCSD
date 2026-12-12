@@ -234,6 +234,59 @@ scenario_invention, а также total_product_qty из production_plan.
   tree_builder); тесты: tests/test_aggregate_reactions.py (4 теста);
 - статус: реализовано, полный прогон зелёный (114); ожидает приёмку.
 
+### ✅ Настройки и бонусы (краткосрочная задача, вне roadmap)
+- app_settings: + structure_me_bonus_t1/upwell/t2/drones и
+  skills_implants_invention_bonus (всё в %); редактирование через страницу Settings;
+- production_plan: + structure_me_bonus_key ('none'/'t1_ships'/'upwell'/'t2_ships'/
+  'drones_ammo') — свойство плана; проценты резолвятся из app_settings при
+  расчёте (будущая автоматизация категории подставит тот же ключ — без
+  переписывания расчётов);
+- tree_builder: параметр structure_me_bonus — применяется ПОСЛЕ ME BPC и только
+  к материалам корневого продукта (множительно); EVE-исключение base==1
+  покрывает и бонус (ожидает живой верификации); per-node ME — отдельная
+  следующая история;
+- invention: chance использует глобальный бонус (app_settings, % → доля),
+  формула МУЛЬТИПЛИКАТИВНАЯ base × (1 + skills) × dec_mult (живая сверка
+  34% × 1.433 × 1.5 = 73.1% — совпало с экраном игры); таблица
+  invention_skills пока НЕ читается (будущая детализация, защита от
+  двойного счёта); явный параметр skill_bonus (live-calc) имеет приоритет;
+- GUI: страница Settings (внизу сайдбара) + комбобокс «Structure ME bonus»
+  в редакторе (сохранение/загрузка плана);
+- тесты: tests/test_structure_bonus.py (11 тестов); полный прогон зелёный (125);
+- ВНИМАНИЕ: схема БД изменилась — нужен повторный прогон setup_sql →
+  setup_staticdata → setup_marketdata на живой БД.
+
+### ✅ Модель налогов + Production economy + стандартилизация палитры
+- Налоги: broker_fee берётся с рыночных закупок (материалы; датакоры +
+  декриптор инвента внутри attempt_cost × (1 + broker_fee)); sales_tax +
+  broker_fee — с продажи (как раньше); job costs и BPC base_cost без налога
+  (не рыночные сделки); ProfitReport: broker_fee_purchase_isk /
+  broker_fee_sales_isk / sales_tax_isk;
+- Блок Production economy (редактор): Sell price (gross) + строки налогов
+  (8pt italic, зелёный/красный тёмный акцент), Materials (buy price) +
+  broker fee закупок, BPC/Job costs, PROFIT (маржа %); строка Invention убрана;
+- Палитра: AccentColorBlueLight → AccentColorBlue_light (опечатку поправил
+  пользователь), добавлены TextMuted, AccentColorMint/_dark/_light;
+  overview: github-цвета заменены палитрой, мёртвая ссылка на старое имя
+  убрана (иначе KeyError);
+- Типографика: классы QSS (PageTitle/CardTitle/HintText/InfoText/InfoTitle/
+  EcoStats/PlaceholderText/ScenarioLink/ScenarioRow/#ProductCard/Separator),
+  QScrollArea прозрачный глобально; хардкод-hex убран из scenario_editor,
+  overview, settings_page, new_bpc (debug_console осознанно не тронут);
+- Тесты приведены к новой эталонной математике налогов (test_profit,
+  test_aggregate, test_aggregate_reactions); полный прогон зелёный (125);
+- Smoke: offscreen-сборка MainWindow + переключение страниц — OK;
+- Финальная верстка economy: правая часть — две колонки «лейблы | числа»
+  (обе вправо), tax-строки разбиты на название + сумму в своих колонках;
+  цвета строк: Sell — зелёный, Materials — красный, BPC — синий,
+  Job costs — оранжевый; конвенция цветов зафиксирована в ocsd.md §6;
+- Живая приёмка (пользователь): формула шанса инвента (73.1%) и ME-бонусы
+  подтверждены; расхождение налогов с игрой объяснено округлением
+  exibition-процентов (истинная ставка sales ≈3.375%, broker ≈1.2462% —
+  игра показывает округлённые), формула точна (ставка × цена), расхождение
+  признано незначительным; ставки в UI — формат :g (точная);
+- Полный прогон тестов на момент закрытия дня: 125 passed.
+
 ### 🔄 Остаток фазы I — см. Roadmap §9 (следующий шаг: 6, экран Blueprints).
 
 ---
@@ -265,7 +318,7 @@ qty ребёнка     = per_job × jobs_parent
 raw_per_job = ceil(raw_need/jobs)
 
 Инвент:
-chance = clamp(base + skill_bonus, 0, 1) × dec_mult      # preliminary
+chance = clamp(base × (1 + skills_bonus) × dec_mult, 0, 1)  # multiplicative
 attempt_cost = t1_job + Σ(dc×price) + decryptor_price
 expected_cost = attempt_cost/chance
 cost_bpc = expected_cost × attempts

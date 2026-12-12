@@ -183,3 +183,82 @@ QHeaderView::section {
     border-bottom: 1px solid @MainFrameDark;
     font-weight: bold;
 }
+
+/* === Typography classes (standardised sizes/colors) === */
+.PageTitle {
+    font-size: 18pt;
+    font-weight: bold;
+    color: @TextHeader;
+    background-color: transparent;
+}
+
+.CardTitle {
+    font-size: 14pt;
+    font-weight: bold;
+    color: @TextHeader;
+    background-color: transparent;
+}
+
+.HintText {
+    font-size: 8pt;
+    font-style: italic;
+    color: @TextSecondary;
+    background-color: transparent;
+}
+
+.InfoText {
+    font-size: 9pt;
+    color: @AccentColorMint;
+    background-color: transparent;
+}
+
+.InfoTitle {
+    font-size: 10pt;
+    font-weight: bold;
+    color: @AccentColorMint;
+    background-color: transparent;
+}
+
+.EcoStats {
+    font-size: 11pt;
+    color: @TextPrimary;
+}
+
+.PlaceholderText {
+    font-size: 12pt;
+    color: @TextSecondary;
+}
+
+/* === Overview cards & scenario rows === */
+#ProductCard {
+    background-color: @WindowBackground;
+    border: 1px solid @MainFrameLight;
+    border-radius: 6px;
+}
+
+.ScenarioRow {
+    background-color: @MainBackground;
+    border-radius: 4px;
+}
+
+.ScenarioLink {
+    color: @AccentColorBlue_light;
+    font-weight: bold;
+    font-size: 11pt;
+    background-color: transparent;
+}
+
+.ScenarioLink:hover {
+    color: @AccentColorBlue;
+}
+
+/* === Scroll areas (transparent over the page background) === */
+QScrollArea {
+    background-color: transparent;
+    border: none;
+}
+
+/* === Separator === */
+QFrame.Separator {
+    color: @MainFrameLight;
+}

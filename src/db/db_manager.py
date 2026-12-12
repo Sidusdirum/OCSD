@@ -561,29 +561,83 @@ def get_app_settings() -> Dict[str, Any]:
         row = conn.execute("SELECT * FROM app_settings WHERE id = 1").fetchone()
         if row:
             return dict(row)
-        conn.execute("""
-            INSERT INTO app_settings (id, sales_tax_percent, broker_fee_percent)
-            VALUES (1, 2.5, 3.0)
-        """)
-        return {"id": 1, "sales_tax_percent": 2.5, "broker_fee_percent": 3.0}
+        conn.execute("INSERT INTO app_settings (id) VALUES (1)")
+        row = conn.execute("SELECT * FROM app_settings WHERE id = 1").fetchone()
+        return dict(row)
 
 
 def update_app_settings(
         sales_tax_percent: Optional[float] = None,
         broker_fee_percent: Optional[float] = None,
+        structure_me_bonus_t1: Optional[float] = None,
+        structure_me_bonus_upwell: Optional[float] = None,
+        structure_me_bonus_t2: Optional[float] = None,
+        structure_me_bonus_drones: Optional[float] = None,
+        skills_implants_invention_bonus: Optional[float] = None,
 ) -> None:
-    if sales_tax_percent is not None:
-        with get_connection() as conn:
-            conn.execute(
-                "UPDATE app_settings SET sales_tax_percent = ? WHERE id = 1",
-                (sales_tax_percent,),
-            )
-    if broker_fee_percent is not None:
-        with get_connection() as conn:
-            conn.execute(
-                "UPDATE app_settings SET broker_fee_percent = ? WHERE id = 1",
-                (broker_fee_percent,),
-            )
+    """Частично обновляет строку настроек (только переданные поля)."""
+    fields = {
+        "sales_tax_percent": sales_tax_percent,
+        "broker_fee_percent": broker_fee_percent,
+        "structure_me_bonus_t1": structure_me_bonus_t1,
+        "structure_me_bonus_upwell": structure_me_bonus_upwell,
+        "structure_me_bonus_t2": structure_me_bonus_t2,
+        "structure_me_bonus_drones": structure_me_bonus_drones,
+        "skills_implants_invention_bonus": skills_implants_invention_bonus,
+    }
+    updates = {k: v for k, v in fields.items() if v is not None}
+    if not updates:
+        return
+    set_clause = ", ".join(f"{key} = ?" for key in updates)
+    with get_connection() as conn:
+        conn.execute(
+            f"UPDATE app_settings SET {set_clause} WHERE id = 1",
+            [*updates.values()],
+        )
+
+
+# ==========================================
+# 7.1 Бонусы ME структур и навыки инвента
+#     Ключ бонуса хранится в production_plan.structure_me_bonus_key,
+#     проценты — в app_settings. Резолв ключ -> процент при расчёте.
+# ==========================================
+
+STRUCTURE_ME_BONUS_OPTIONS = (
+    ("none", "None"),
+    ("t1_ships", "Large and medium T1 ships & modules"),
+    ("upwell", "Upwell structures, fuel & cap components"),
+    ("t2_ships", "Large and medium T2 ships & components"),
+    ("drones_ammo", "Drones & Ammo"),
+)
+
+VALID_STRUCTURE_BONUS_KEYS = tuple(key for key, _ in STRUCTURE_ME_BONUS_OPTIONS)
+
+_STRUCTURE_BONUS_COLUMN = {
+    "t1_ships": "structure_me_bonus_t1",
+    "upwell": "structure_me_bonus_upwell",
+    "t2_ships": "structure_me_bonus_t2",
+    "drones_ammo": "structure_me_bonus_drones",
+}
+
+
+def validate_structure_bonus_key(key: Any) -> str:
+    """Валидирует ключ бонуса структуры; ValueError при неизвестном ключе."""
+    if not isinstance(key, str) or key not in VALID_STRUCTURE_BONUS_KEYS:
+        raise ValueError(
+            f"Недопустимый structure_me_bonus_key: {key!r}. "
+            f"Ожидается одно из {VALID_STRUCTURE_BONUS_KEYS}"
+        )
+    return key
+
+
+def resolve_structure_me_bonus(key: Optional[str]) -> float:
+    """Процент ME-бонуса структуры по ключу плана (0.0 для 'none'/None)."""
+    if not key or key == "none":
+        return 0.0
+    column = _STRUCTURE_BONUS_COLUMN.get(key)
+    if column is None:
+        raise ValueError(f"Неизвестный ключ structure_me_bonus: {key!r}")
+    return float(get_app_settings().get(column, 0.0) or 0.0)
 
 
 # ==========================================
@@ -647,6 +701,7 @@ def create_production_plan(
         blueprint_bp_typeid: int,
         blueprint_kind: str,
         activity: str,
+        structure_me_bonus_key: str = "none",
 ) -> int:
     """
     Создаёт план, возвращает его id.
@@ -661,15 +716,18 @@ def create_production_plan(
         raise ValueError(f"Invalid plan activity: {activity}. Expected manufacturing or reaction")
     if run_count < 1:
         raise ValueError(f"run_count must be >= 1, got {run_count}")
+    validate_structure_bonus_key(structure_me_bonus_key)
 
     with get_connection() as conn:
         cur = conn.execute("""
             INSERT INTO production_plan
                 (label, product_typeid, run_count,
-                 blueprint_bp_typeid, blueprint_kind, activity)
-            VALUES (?, ?, ?, ?, ?, ?)
+                 blueprint_bp_typeid, blueprint_kind, activity,
+                 structure_me_bonus_key)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
         """, (label, product_typeid, run_count,
-              blueprint_bp_typeid, blueprint_kind, activity))
+              blueprint_bp_typeid, blueprint_kind, activity,
+              structure_me_bonus_key))
         return cur.lastrowid
 
 
@@ -706,7 +764,8 @@ def update_production_plan(plan_id: int, **fields: Any) -> None:
 
     Разрешённые поля (whitelist):
         label, product_typeid, run_count,
-        blueprint_bp_typeid, blueprint_kind, activity, is_active.
+        blueprint_bp_typeid, blueprint_kind, activity, is_active,
+        structure_me_bonus_key.
 
     Поведение:
         * неизвестное поле или пустое/невалидное значение -> ValueError;
@@ -720,6 +779,7 @@ def update_production_plan(plan_id: int, **fields: Any) -> None:
     allowed = {
         "label", "product_typeid", "run_count",
         "blueprint_bp_typeid", "blueprint_kind", "activity", "is_active",
+        "structure_me_bonus_key",
     }
 
     unknown = set(fields) - allowed
@@ -783,6 +843,10 @@ def update_production_plan(plan_id: int, **fields: Any) -> None:
             updates["is_active"] = value
         else:
             raise ValueError(f"is_active должен быть bool или 0/1, получено {value!r}")
+
+    if "structure_me_bonus_key" in fields:
+        updates["structure_me_bonus_key"] = validate_structure_bonus_key(
+            fields["structure_me_bonus_key"])
 
     set_clause = ", ".join(f"{key} = ?" for key in updates)
     values = [*updates.values(), plan_id]

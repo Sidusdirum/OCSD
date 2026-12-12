@@ -23,14 +23,11 @@ from src.gui.theme import PALETTE
 
 log = logging.getLogger("ocsd.gui.overview")
 
-# --- palette (kept in sync with the rest of the app) ---
-_CARD_BG = "#1e1e24"
-_CARD_BORDER = "#2a2a35"
-_ROW_BG = "#121218"
-_MUTED = "#888888"
-_SUBTLE = "#aaaaaa"
-_POS = "#3fb950"   # profit >= 0
-_NEG = "#f85149"   # profit < 0
+# --- palette (single source: src.gui.theme) ---
+_MUTED = PALETTE["TextSecondary"]
+_SUBTLE = PALETTE["TextMuted"]
+_POS = PALETTE["AccentColorGreen"]   # profit >= 0
+_NEG = PALETTE["AccentColorRed"]     # profit < 0
 
 
 def _isk(value: float) -> str:
@@ -56,16 +53,14 @@ class OverviewPage(QWidget):
         layout.setSpacing(20)
 
         header = QLabel("📊 Овервью производства")
-        header.setStyleSheet("font-size: 18pt; font-weight: bold; color: #ffffff;")
+        header.setProperty("class", "PageTitle")
         layout.addWidget(header)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setStyleSheet("QScrollArea { background-color: transparent; }")
 
         self.scroll_content = QWidget()
-        self.scroll_content.setStyleSheet("background-color: transparent;")
         self.scroll_layout = QVBoxLayout(self.scroll_content)
         self.scroll_layout.setContentsMargins(0, 0, 0, 0)
         self.scroll_layout.setSpacing(15)
@@ -82,27 +77,18 @@ class OverviewPage(QWidget):
         """Returns (card, layout) for a titled card block."""
         card = QFrame()
         card.setObjectName("ProductCard")
-        card.setStyleSheet(f"""
-            #ProductCard {{
-                background-color: {_CARD_BG};
-                border: 1px solid {_CARD_BORDER};
-                border-radius: 6px;
-            }}
-        """)
         card_layout = QVBoxLayout(card)
         card_layout.setContentsMargins(15, 15, 15, 15)
         card_layout.setSpacing(10)
 
         lbl = QLabel(title)
-        lbl.setStyleSheet(
-            "font-size: 14pt; font-weight: bold; color: #ffffff; "
-            "background: transparent;"
-        )
+        lbl.setProperty("class", "CardTitle")
         card_layout.addWidget(lbl)
         return card, card_layout
 
     @staticmethod
-    def _val(text: str, color: str = "#ffffff", bold: bool = False, size: int = 10) -> QLabel:
+    def _val(text: str, color: str = None, bold: bool = False, size: int = 10) -> QLabel:
+        color = color or PALETTE["TextHeader"]
         lbl = QLabel(str(text))
         weight = "bold" if bold else "normal"
         lbl.setStyleSheet(
@@ -132,7 +118,8 @@ class OverviewPage(QWidget):
             log.exception("pool aggregation failed")
             warn = QLabel(f"⚠️ Не удалось собрать пул: {exc}")
             warn.setStyleSheet(
-                "color: #f85149; font-size: 11pt; background: transparent;"
+                f"color: {PALETTE['AccentColorRed']}; font-size: 11pt; "
+                "background: transparent;"
             )
             self._add(warn)
 
@@ -151,7 +138,7 @@ class OverviewPage(QWidget):
 
         if not groups:
             lbl = QLabel("У вас пока нет сохранённых сценариев.")
-            lbl.setStyleSheet("color: #888888; font-size: 12pt;")
+            lbl.setProperty("class", "PlaceholderText")
             lbl.setAlignment(Qt.AlignCenter)
             self._add(lbl)
             return
@@ -180,7 +167,7 @@ class OverviewPage(QWidget):
         for r, (key, value, color) in enumerate(rows):
             grid.addWidget(self._val(key, _MUTED), r, 0)
             grid.addWidget(
-                self._val(value, color or "#ffffff", bold=True, size=11), r, 1
+                self._val(value, color, bold=True, size=11), r, 1
             )
         grid.setColumnStretch(2, 1)
         card_layout.addLayout(grid)
@@ -229,7 +216,8 @@ class OverviewPage(QWidget):
                 f"expected: {_isk(inv.expected_cost)}"
             )
             head.setStyleSheet(
-                "color: #ffffff; font-size: 10pt; background: transparent;"
+                f"color: {PALETTE['TextHeader']}; font-size: 10pt; "
+                "background: transparent;"
             )
             card_layout.addWidget(head)
 
@@ -283,12 +271,7 @@ class OverviewPage(QWidget):
 
     def _scenario_row(self, s, pool):
         scen_row = QFrame()
-        scen_row.setStyleSheet(f"""
-            QFrame {{
-                background-color: {_ROW_BG};
-                border-radius: 4px;
-            }}
-        """)
+        scen_row.setProperty("class", "ScenarioRow")
         row_layout = QHBoxLayout(scen_row)
         row_layout.setContentsMargins(10, 8, 10, 8)
 
@@ -298,19 +281,7 @@ class OverviewPage(QWidget):
 
         # Clickable scenario name -> open in editor
         lbl_name = QLabel(s['label'])
-        color_normal = PALETTE["AccentColorBlueLight"]
-        color_hover = PALETTE["AccentColorBlue"]
-        lbl_name.setStyleSheet(f"""
-            QLabel {{
-                color: {color_normal};
-                font-weight: bold;
-                font-size: 11pt;
-                background: transparent;
-            }}
-            QLabel:hover {{
-                color: {color_hover};
-            }}
-        """)
+        lbl_name.setProperty("class", "ScenarioLink")
         lbl_name.setCursor(QCursor(Qt.PointingHandCursor))
         lbl_name.mousePressEvent = (
             lambda event, sid=s['id']: self.scenario_selected.emit(sid)
@@ -332,7 +303,8 @@ class OverviewPage(QWidget):
         )
         lbl_info = QLabel(info_text)
         lbl_info.setStyleSheet(
-            "color: #888888; font-size: 10pt; background: transparent;"
+            f"color: {PALETTE['TextSecondary']}; font-size: 10pt; "
+            "background: transparent;"
         )
 
         row_layout.addWidget(lbl_name)

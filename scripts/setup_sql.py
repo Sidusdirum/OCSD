@@ -220,7 +220,12 @@ def init_schema() -> None:
         CREATE TABLE app_settings (
             id INTEGER PRIMARY KEY CHECK (id = 1),
             sales_tax_percent REAL NOT NULL DEFAULT 2.5,
-            broker_fee_percent REAL NOT NULL DEFAULT 3.0
+            broker_fee_percent REAL NOT NULL DEFAULT 3.0,
+            structure_me_bonus_t1 REAL NOT NULL DEFAULT 0.0,
+            structure_me_bonus_upwell REAL NOT NULL DEFAULT 0.0,
+            structure_me_bonus_t2 REAL NOT NULL DEFAULT 0.0,
+            structure_me_bonus_drones REAL NOT NULL DEFAULT 0.0,
+            skills_implants_invention_bonus REAL NOT NULL DEFAULT 0.0
         )
     """)
     cur.execute(
@@ -242,6 +247,7 @@ def init_schema() -> None:
             blueprint_kind TEXT NOT NULL CHECK (blueprint_kind IN ('bpo', 'bpc', 'reaction')),
             activity TEXT NOT NULL CHECK (activity IN ('manufacturing', 'reaction')),
             is_active INTEGER NOT NULL DEFAULT 0,
+            structure_me_bonus_key TEXT NOT NULL DEFAULT 'none',
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)

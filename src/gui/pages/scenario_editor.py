@@ -20,7 +20,9 @@ from src.db.db_manager import (
     set_plan_active,
     get_invention_info_for_t2_product,
     get_materials_for_blueprint,
-    get_invention_skill_bonus,
+    get_app_settings,
+    resolve_structure_me_bonus,
+    STRUCTURE_ME_BONUS_OPTIONS,
     list_decryptors,
     save_plan_invention,
     get_plan_invention,
@@ -37,6 +39,7 @@ from src.core.blueprints import create_t2_plan_with_invention
 from src.core.tree_builder import build_scenario_tree
 from src.core.profit import calculate_profit
 from src.core.invention import calculate_invention_cost, derive_plan_volume
+from src.gui.theme import PALETTE
 
 MARGIN = 24
 
@@ -103,7 +106,6 @@ class ScenarioEditorPage(QWidget):
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setFrameShape(QFrame.NoFrame)
         self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.scroll_area.setStyleSheet("QScrollArea { background: transparent; }")
         page_layout.addWidget(self.scroll_area)
 
         content = QWidget()
@@ -158,52 +160,65 @@ class ScenarioEditorPage(QWidget):
         self.combo_bpc = QComboBox()
         form_layout.addWidget(self.combo_bpc, 1, 1, 1, 3)
 
+        # Structure ME bonus (plan property): percent resolved from settings
+        form_layout.addWidget(QLabel("Structure ME bonus:"), 2, 0)
+        self.combo_struct_bonus = QComboBox()
+        for _key, _label in STRUCTURE_ME_BONUS_OPTIONS:
+            self.combo_struct_bonus.addItem(_label, userData=_key)
+        self.combo_struct_bonus.setToolTip(
+            "Structure ME bonus applied after the BPC ME "
+            "to the root product's materials."
+        )
+        self.combo_struct_bonus.currentIndexChanged.connect(
+            self._trigger_realtime_update)
+        form_layout.addWidget(self.combo_struct_bonus, 2, 1, 1, 3)
+
         self.lbl_bpc_hint = QLabel("Select BPC or create new")
-        self.lbl_bpc_hint.setStyleSheet("color: #888888; font-style: italic;")
-        form_layout.addWidget(self.lbl_bpc_hint, 2, 1, 1, 3)
+        self.lbl_bpc_hint.setProperty("class", "HintText")
+        form_layout.addWidget(self.lbl_bpc_hint, 3, 1, 1, 3)
 
         # Row: Run count (input) + derived items hint
         self.lbl_run_count = QLabel("Run count:")
-        form_layout.addWidget(self.lbl_run_count, 3, 0)
+        form_layout.addWidget(self.lbl_run_count, 4, 0)
         self.input_run_count = QLineEdit("1")
         self.input_run_count.setValidator(QIntValidator(1, 100000, self))
-        form_layout.addWidget(self.input_run_count, 3, 1)
+        form_layout.addWidget(self.input_run_count, 4, 1)
         self.input_run_count.textChanged.connect(self._update_derived_info)
         self.input_run_count.textChanged.connect(self._trigger_realtime_update)
 
         self.lbl_items_hint = QLabel("→ items will be produced: —")
-        self.lbl_items_hint.setStyleSheet("color: #888888; font-size: 9pt;")
-        form_layout.addWidget(self.lbl_items_hint, 3, 2, 1, 2)
+        self.lbl_items_hint.setProperty("class", "HintText")
+        form_layout.addWidget(self.lbl_items_hint, 4, 2, 1, 2)
 
         # Row: Job cost (price of ONE FULL job)
         self.lbl_job_cost = QLabel("Job cost:")
-        form_layout.addWidget(self.lbl_job_cost, 4, 0)
+        form_layout.addWidget(self.lbl_job_cost, 5, 0)
         self.input_cost = QLineEdit("0.00")
         self.input_cost.setValidator(QDoubleValidator(0.0, 1e15, 2, self))
-        form_layout.addWidget(self.input_cost, 4, 1)
+        form_layout.addWidget(self.input_cost, 5, 1)
         self.input_cost.textChanged.connect(self._trigger_realtime_update)
 
         # Row: Invention job cost (T2 only; price of ONE invention job)
         self.lbl_inv_job_cost = QLabel("Invention job cost:")
         self.lbl_inv_job_cost.setVisible(False)
-        form_layout.addWidget(self.lbl_inv_job_cost, 5, 0)
+        form_layout.addWidget(self.lbl_inv_job_cost, 6, 0)
         self.input_inv_job_cost = QLineEdit("0.00")
         self.input_inv_job_cost.setValidator(QDoubleValidator(0.0, 1e15, 2, self))
         self.input_inv_job_cost.setVisible(False)
-        form_layout.addWidget(self.input_inv_job_cost, 5, 1)
+        form_layout.addWidget(self.input_inv_job_cost, 6, 1)
         self.input_inv_job_cost.textChanged.connect(self._trigger_realtime_update)
 
         self.lbl_form_hint = QLabel(
             "Run count = how many times the BPC is launched fully;\n"
             "Job cost = price of ONE full job (all runs of that job)."
         )
-        self.lbl_form_hint.setStyleSheet("color: #666666; font-size: 9pt; font-style: italic;")
-        form_layout.addWidget(self.lbl_form_hint, 4, 2, 1, 2)
+        self.lbl_form_hint.setProperty("class", "HintText")
+        form_layout.addWidget(self.lbl_form_hint, 5, 2, 1, 2)
 
         # Row: BPC-derived info (read-only)
         self.lbl_bpc_info = QLabel("")
-        self.lbl_bpc_info.setStyleSheet("color: #6a9fb5; font-size: 9pt;")
-        form_layout.addWidget(self.lbl_bpc_info, 6, 1, 1, 3)
+        self.lbl_bpc_info.setProperty("class", "InfoText")
+        form_layout.addWidget(self.lbl_bpc_info, 7, 1, 1, 3)
 
         # --- Invention block (T2 products only): decryptor + preview ---
         self.wid_invention = QFrame()
@@ -213,7 +228,7 @@ class ScenarioEditorPage(QWidget):
         inv_layout.setSpacing(10)
 
         self.lbl_invention_title = QLabel("Invention (T2)")
-        self.lbl_invention_title.setStyleSheet("font-weight: bold; color: #6a9fb5;")
+        self.lbl_invention_title.setProperty("class", "InfoTitle")
         inv_layout.addWidget(self.lbl_invention_title, 0, 0)
 
         inv_layout.addWidget(QLabel("Decryptor:"), 1, 0)
@@ -222,16 +237,16 @@ class ScenarioEditorPage(QWidget):
         self.combo_decryptor.currentIndexChanged.connect(self._trigger_realtime_update)
 
         self.lbl_invention_info = QLabel("")
-        self.lbl_invention_info.setStyleSheet("color: #888888; font-size: 9pt;")
+        self.lbl_invention_info.setProperty("class", "HintText")
         inv_layout.addWidget(self.lbl_invention_info, 2, 1, 1, 2)
 
-        form_layout.addWidget(self.wid_invention, 7, 0, 1, 4)
+        form_layout.addWidget(self.wid_invention, 8, 0, 1, 4)
 
         main_layout.addLayout(form_layout)
 
         line = QFrame()
         line.setFrameShape(QFrame.HLine)
-        line.setStyleSheet("color: #2a2a35;")
+        line.setProperty("class", "Separator")
         main_layout.addWidget(line)
 
         # 3. Economy block
@@ -244,11 +259,11 @@ class ScenarioEditorPage(QWidget):
         eco_layout.setSpacing(10)
 
         lbl_eco_title = QLabel("\U0001F4B0 Production economy")
-        lbl_eco_title.setStyleSheet("font-size: 14pt; font-weight: bold; color: #ffffff;")
+        lbl_eco_title.setProperty("class", "CardTitle")
         eco_layout.addWidget(lbl_eco_title)
 
         self.lbl_eco_stats = QLabel("")
-        self.lbl_eco_stats.setStyleSheet("font-size: 11pt; color: #dcdcdc;")
+        self.lbl_eco_stats.setProperty("class", "EcoStats")
         eco_layout.addWidget(self.lbl_eco_stats)
 
         main_layout.addWidget(self.economy_widget)
@@ -276,7 +291,7 @@ class ScenarioEditorPage(QWidget):
         main_layout.addWidget(self.tree_view)
 
         self.lbl_tree_placeholder = QLabel("Select a product and a BPC to display the tree")
-        self.lbl_tree_placeholder.setStyleSheet("color: #888888; font-size: 12pt;")
+        self.lbl_tree_placeholder.setProperty("class", "PlaceholderText")
         self.lbl_tree_placeholder.setAlignment(Qt.AlignCenter)
         self.lbl_tree_placeholder.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         main_layout.addWidget(self.lbl_tree_placeholder, stretch=1)
@@ -362,6 +377,10 @@ class ScenarioEditorPage(QWidget):
             return float(self.input_inv_job_cost.text() or 0.0)
         except ValueError:
             return 0.0
+
+    def _structure_bonus_percent(self) -> float:
+        """Structure ME bonus (percent) for the current form state."""
+        return resolve_structure_me_bonus(self.combo_struct_bonus.currentData())
 
     def _safe_virtual_t2(self):
         """Virtual T2 BPC for the current form state; None if not computable."""
@@ -588,6 +607,7 @@ class ScenarioEditorPage(QWidget):
             self._runs_per_copy(),
             self._effective_me(),
             self.combo_decryptor.currentData() if self._invention else None,
+            self._structure_bonus_percent(),
         )
 
     def _refresh_invention_info(self):
@@ -647,9 +667,11 @@ class ScenarioEditorPage(QWidget):
             f"{get_job_cost(t1_item):.2f}" if t1_item else "0.00"
         )
 
-        skill = get_invention_skill_bonus(info['t1_bp_typeid'])
+        skills_pct = float(
+            get_app_settings().get('skills_implants_invention_bonus', 0.0) or 0.0)
         self.lbl_invention_title.setText(
-            f"Invention (T2): base chance {info['probability']}, skill bonus {skill}"
+            f"Invention (T2): base chance {info['probability']}, "
+            f"skills bonus {skills_pct}%"
         )
         self._update_form_labels()
         _debug(
@@ -923,6 +945,7 @@ class ScenarioEditorPage(QWidget):
                         strategy_map={},
                         depth_limit=6,
                         jobs_root_override=jobs_root,
+                        structure_me_bonus=self._structure_bonus_percent(),
                     )
                 else:
                     # 0 T2 BPCs - no production, but inputs were spent
@@ -942,6 +965,7 @@ class ScenarioEditorPage(QWidget):
                     strategy_map={},
                     depth_limit=6,
                     jobs_root_override=jobs_root,
+                    structure_me_bonus=self._structure_bonus_percent(),
                 )
 
             self._is_updating_tree = True
@@ -1056,6 +1080,10 @@ class ScenarioEditorPage(QWidget):
                         run_count=run_count,
                         invention_params=inv_params,
                     )
+                    update_production_plan(
+                        new_id,
+                        structure_me_bonus_key=self.combo_struct_bonus.currentData(),
+                    )
                     self.current_scenario_id = new_id
                     self.btn_delete.setEnabled(True)
                     _debug(f"T2 plan #{new_id} created")
@@ -1069,6 +1097,7 @@ class ScenarioEditorPage(QWidget):
                         self.current_scenario_id,
                         run_count=run_count,
                         label=label,
+                        structure_me_bonus_key=self.combo_struct_bonus.currentData(),
                     )
                     save_plan_invention(self.current_scenario_id, inv_params)
                     _debug(
@@ -1094,6 +1123,10 @@ class ScenarioEditorPage(QWidget):
                     user_bpc_id=bpc['id'],
                     job_cost_per_job=job_cost,
                 )
+                update_production_plan(
+                    new_id,
+                    structure_me_bonus_key=self.combo_struct_bonus.currentData(),
+                )
                 self.current_scenario_id = new_id
                 self.btn_delete.setEnabled(True)
                 self.input_scenario_name.setReadOnly(False)
@@ -1117,6 +1150,7 @@ class ScenarioEditorPage(QWidget):
                     self.current_scenario_id,
                     run_count=run_count,
                     label=label,
+                    structure_me_bonus_key=self.combo_struct_bonus.currentData(),
                 )
                 # Save local strategy to DB (was missing in this branch)
                 for tid, produce in self.local_strategy.items():
@@ -1247,6 +1281,7 @@ class ScenarioEditorPage(QWidget):
                 strategy_map=self.local_strategy,  # local strategy wins
                 depth_limit=6,
                 jobs_root_override=jobs_root,
+                structure_me_bonus=self._structure_bonus_percent(),
             )
 
             report = calculate_profit(
@@ -1268,63 +1303,77 @@ class ScenarioEditorPage(QWidget):
             product_name = report.product_name
             profit = report.profit
             margin = report.margin_percent
-            color = "#4caf50" if profit >= 0 else "#d94848"
+            color = (PALETTE["AccentColorGreen"] if profit >= 0
+                     else PALETTE["AccentColorRed"])
 
-            # Invention rows (chance/attempts/T2 BPCs) for T2 products
-            inv_rows = ""
-            if self._invention:
-                if report.invention_error:
-                    inv_rows = f"""
-                    <tr>
-                        <td></td>
-                        <td></td>
-                        <td align='right'><b>Invention:</b></td>
-                        <td align='right' style='color: #d94848;'>
-                            {report.invention_error}
-                        </td>
-                    </tr>
-                    """
-                elif report.invention_chance is not None:
-                    inv_rows = f"""
-                    <tr>
-                        <td></td>
-                        <td></td>
-                        <td align='right'><b>Invention:</b></td>
-                        <td align='right' style='color: #888888;'>
-                            chance {report.invention_chance * 100:.1f}% |
-                            attempts {report.invention_attempts} |
-                            T2 BPCs {vol.t2_bpcs}
-                        </td>
-                    </tr>
-                    """
+            # Tax breakdown rows (rates from app_settings, amounts from the report)
+            settings = get_app_settings()
+            broker_pct = float(settings.get("broker_fee_percent", 0.0))
+            sales_tax_pct = float(settings.get("sales_tax_percent", 0.0))
+            tax_green = PALETTE["AccentColorGreen_dark"]   # sale-side taxes
+            tax_red = PALETTE["AccentColorRed_dark"]       # purchase-side tax
+            sell_green = PALETTE["AccentColorGreen"]       # sale prices
+            buy_red = PALETTE["AccentColorRed"]            # purchase prices
+            bpc_blue = PALETTE["AccentColorBlue"]          # BPC
+            jobs_orange = PALETTE["AccentColorOrange"]     # production jobs
+            note_style = "font-size: 8pt; font-style: italic;"
 
             text = f"""
             <table width='100%' cellspacing='5'>
                 <tr>
                     <td><b>Product:</b></td>
                     <td>{product_name} (x{total_qty:,})</td>
-                    <td align='right'><b>Revenue:</b></td>
-                    <td align='right' style='color: #dcdcdc;'>{report.revenue_net_default:,.0f} ISK</td>
+                    <td align='right' style='color: {sell_green};'><b>Sell price:</b></td>
+                    <td align='right' style='color: {sell_green};'>{report.revenue_gross_default:,.0f} ISK</td>
+                </tr>
+                <tr>
+                    <td></td>
+                    <td></td>
+                    <td align='right' style='{note_style} color: {tax_green};'>
+                        Broker's fee ({broker_pct:g}%):
+                    </td>
+                    <td align='right' style='{note_style} color: {tax_green};'>
+                        -{report.broker_fee_sales_isk:,.0f} ISK
+                    </td>
+                </tr>
+                <tr>
+                    <td></td>
+                    <td></td>
+                    <td align='right' style='{note_style} color: {tax_green};'>
+                        Sales tax ({sales_tax_pct:g}%):
+                    </td>
+                    <td align='right' style='{note_style} color: {tax_green};'>
+                        -{report.sales_tax_isk:,.0f} ISK
+                    </td>
                 </tr>
                 <tr>
                     <td><b>Jobs:</b></td>
                     <td>{jobs_root} x {runs_per_copy} runs</td>
-                    <td align='right'><b>Materials:</b></td>
-                    <td align='right' style='color: #888888;'>{report.cost_materials:,.0f} ISK</td>
+                    <td align='right' style='color: {buy_red};'><b>Materials (buy price):</b></td>
+                    <td align='right' style='color: {buy_red};'>{report.cost_materials:,.0f} ISK</td>
                 </tr>
                 <tr>
                     <td></td>
                     <td></td>
-                    <td align='right'><b>BPC cost:</b></td>
-                    <td align='right' style='color: #888888;'>{report.cost_bpc:,.0f} ISK</td>
+                    <td align='right' style='{note_style} color: {tax_red};'>
+                        Broker's fee ({broker_pct:g}%):
+                    </td>
+                    <td align='right' style='{note_style} color: {tax_red};'>
+                        -{report.broker_fee_purchase_isk:,.0f} ISK
+                    </td>
                 </tr>
                 <tr>
                     <td></td>
                     <td></td>
-                    <td align='right'><b>Job costs:</b></td>
-                    <td align='right' style='color: #888888;'>{report.cost_jobs:,.0f} ISK</td>
+                    <td align='right' style='color: {bpc_blue};'><b>BPC cost:</b></td>
+                    <td align='right' style='color: {bpc_blue};'>{report.cost_bpc:,.0f} ISK</td>
                 </tr>
-                {inv_rows}
+                <tr>
+                    <td></td>
+                    <td></td>
+                    <td align='right' style='color: {jobs_orange};'><b>Job costs:</b></td>
+                    <td align='right' style='color: {jobs_orange};'>{report.cost_jobs:,.0f} ISK</td>
+                </tr>
                 <tr>
                     <td></td>
                     <td></td>
@@ -1362,6 +1411,13 @@ class ScenarioEditorPage(QWidget):
         self.input_scenario_name.setReadOnly(False)
         self.input_scenario_name.setText(scenario['label'])
         self.chk_pool.setChecked(bool(scenario.get('is_active')))
+
+        # Structure ME bonus (plan property)
+        bonus_key = scenario.get('structure_me_bonus_key', 'none')
+        for i in range(self.combo_struct_bonus.count()):
+            if self.combo_struct_bonus.itemData(i) == bonus_key:
+                self.combo_struct_bonus.setCurrentIndex(i)
+                break
 
         # Load strategy from DB into local state
         self.local_strategy = get_strategy_map_for_scenario(scenario_id)

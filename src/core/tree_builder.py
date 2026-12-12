@@ -16,6 +16,9 @@ Model (top-down):
   - The root product is NOT a node; root jobs:
         ceil(total_product_qty / (root_max_runs * root_product_quantity))
     Root me/max_runs come from caller (editor form; transitional).
+    structure_me_bonus (percent, the plan's structure-bonus choice) is
+    applied AFTER the BPC ME to the ROOT product's materials only
+    (per-node ME bonuses are a separate future story).
   - Job COSTS are not stored on nodes or blueprints: they are a property of
     the produced item (production_job_costs table, keyed by product +
     location). profit.py resolves them via get_job_cost(node.product_typeid).
@@ -148,6 +151,8 @@ def _build_nodes(
         return []
 
     me_factor = (1.0 - ctx['me'] / 100.0) if ctx['has_me'] else 1.0
+    bonus = ctx.get('structure_bonus', 0.0)
+    bonus_factor = (1.0 - bonus / 100.0) if (ctx['has_me'] and bonus > 0) else 1.0
 
     mat_ids = list(materials.keys())
     name_map = get_item_names_bulk(mat_ids)
@@ -163,10 +168,13 @@ def _build_nodes(
     for mat_id, base in materials.items():
         # EVE exception: ME does not reduce materials whose base usage is
         # exactly 1 per run (e.g. Wetware Mainframe on Mobile Tractor Unit).
-        if ctx['has_me'] and base == 1 and ctx['me'] > 0:
+        # The structure ME bonus follows the same rule (to be verified on
+        # live data; per-node ME is a separate story).
+        if ctx['has_me'] and base == 1 and (ctx['me'] > 0 or bonus > 0):
             per_job = ctx['max_runs']
         else:
-            per_job = math.ceil(base * me_factor * ctx['max_runs'])
+            per_job = math.ceil(
+                base * me_factor * bonus_factor * ctx['max_runs'])
         qty = per_job * ctx['jobs']
 
         produce_self = True
@@ -333,6 +341,7 @@ def build_scenario_tree(
         depth_limit: int = 6,
         region_id: int = DEFAULT_REGION_ID,
         jobs_root_override: Optional[int] = None,
+        structure_me_bonus: float = 0.0,
 ) -> List[Dict[str, Any]]:
     """
     Builds the full scenario tree with per-node parameters and prices.
@@ -347,6 +356,9 @@ def build_scenario_tree(
 
     if not 0 <= me <= 20:
         raise ValueError(f"ME out of range: {me}")
+    if not 0 <= structure_me_bonus <= 100:
+        raise ValueError(
+            f"structure_me_bonus out of range: {structure_me_bonus}")
     if bpc_max_runs < 1:
         raise ValueError("bpc_max_runs must be >= 1")
     if total_product_qty < 1:
@@ -367,6 +379,7 @@ def build_scenario_tree(
         "max_runs": bpc_max_runs,
         "has_me": root_has_me,
         "jobs": jobs_root,
+        "structure_bonus": structure_me_bonus,
     }
 
     log.debug(

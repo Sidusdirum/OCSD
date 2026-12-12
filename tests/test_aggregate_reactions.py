@@ -112,9 +112,10 @@ def test_reaction_pooling_netting(db):
     assert pool.purchases[111].avg_price == pytest.approx(1.0)
 
     # --- money: pool profit rises by the raw-material saving ---
-    # per plan: items = 1*4*20 = 80; materials = 2 raw * 1.0 = 2.0
-    per_plan_profit = 80 * 1000.0 * NET_FACTOR - 2.0
-    assert pool.cost_total == pytest.approx(2 * 2.0 - 1.0)   # saving of 1 unit
+    # per plan: items = 1*4*20 = 80; materials = 2 raw * 1.0 * 1.03 (broker)
+    per_plan_profit = 80 * 1000.0 * NET_FACTOR - 2.0 * 1.03
+    per_plan_cost = 2.0 * 1.03
+    assert pool.cost_total == pytest.approx(2 * per_plan_cost - 1.0)
     assert pool.profit == pytest.approx(2 * per_plan_profit + 1.0)
 
     # --- jobs: reaction group reflects the pool batch ---
@@ -156,8 +157,9 @@ def test_reaction_job_fee_charged_on_pool_batch(db):
     assert pool.jobs["reaction"].cost == pytest.approx(30.0)   # 3 jobs * 10
 
     # saving of 1 raw unit (+1) minus fees (30)
-    per_plan_profit = 80 * 1000.0 * NET_FACTOR - 2.0
-    assert pool.cost_total == pytest.approx(2 * 2.0 - 1.0 + 30.0)
+    per_plan_profit = 80 * 1000.0 * NET_FACTOR - 2.0 * 1.03
+    per_plan_cost = 2.0 * 1.03
+    assert pool.cost_total == pytest.approx(2 * per_plan_cost - 1.0 + 30.0)
     assert pool.profit == pytest.approx(2 * per_plan_profit + 1.0 - 30.0)
 
 

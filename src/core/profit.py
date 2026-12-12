@@ -14,6 +14,10 @@ Key changes (job-cost rework):
 - carried over from earlier steps: per-node jobs (product_quantity aware),
   bpc_shortage, invention error handling, reaction nodes are not purchased
   (their raw materials are), taxes from app_settings.
+Tax model: sales tax + broker fee apply to the product sale (revenue);
+the broker fee ALSO applies to market purchases (materials) - job costs
+and BPC base_cost are not market transactions and stay tax-free. The
+report carries the tax breakdown (ISK) so the GUI never recomputes taxes.
 
 Volume model — SINGLE SOURCE OF TRUTH:
 - callers may pass plan_volume (from invention.derive_plan_volume). When
@@ -77,6 +81,10 @@ class ProfitReport:
     cost_bpc: float = 0.0
     cost_jobs: float = 0.0
     cost_total: float = 0.0
+    # tax breakdown (ISK, derived from app_settings rates)
+    broker_fee_purchase_isk: float = 0.0   # broker fee on market purchases
+    broker_fee_sales_isk: float = 0.0      # broker fee on the product sale
+    sales_tax_isk: float = 0.0             # sales tax on the product sale
 
     product_typeid: int = 0
     product_name: str = ""
@@ -476,19 +484,29 @@ def calculate_profit(
         report_id, unit_default, revenue_gross_default,
     )
 
-    # 10. Revenue after taxes
-    revenue_net_default = revenue_gross_default * (1 - sales_tax - broker_fee)
+    # 10. Revenue after taxes (breakdown for display; net value unchanged)
+    broker_fee_sales_isk = revenue_gross_default * broker_fee
+    sales_tax_isk = revenue_gross_default * sales_tax
+    revenue_net_default = (
+        revenue_gross_default - broker_fee_sales_isk - sales_tax_isk
+    )
 
-    # 11. Total
-    total_cost = cost_materials + cost_bpc + cost_jobs
+    # 11. Total (broker fee applies to market purchases: materials)
+    broker_fee_purchase_isk = cost_materials * broker_fee
+    total_cost = (
+        cost_materials + broker_fee_purchase_isk + cost_bpc + cost_jobs
+    )
     profit = revenue_net_default - total_cost
     margin = (profit / revenue_net_default * 100) if revenue_net_default > 0 else 0.0
 
     log.info(
-        "report #%s DONE: revenue_net=%.2f | materials=%.2f bpc=%.2f "
-        "jobs=%.2f | total=%.2f | profit=%.2f (%.2f%%) | complete=%s "
-        "invention=%s chance=%s attempts=%s shortage=%s",
-        report_id, revenue_net_default, cost_materials, cost_bpc, cost_jobs,
+        "report #%s DONE: revenue_net=%.2f | materials=%.2f "
+        "buy_broker=%.2f bpc=%.2f jobs=%.2f | sales_broker=%.2f "
+        "sales_tax=%.2f | total=%.2f | profit=%.2f (%.2f%%) | "
+        "complete=%s invention=%s chance=%s attempts=%s shortage=%s",
+        report_id, revenue_net_default, cost_materials,
+        broker_fee_purchase_isk, cost_bpc, cost_jobs,
+        broker_fee_sales_isk, sales_tax_isk,
         total_cost, profit, margin, len(missing) == 0,
         eff_is_invention,
         f"{virtual_bpc.success_chance:.4f}" if virtual_bpc else None,
@@ -500,6 +518,9 @@ def calculate_profit(
         cost_bpc=cost_bpc,
         cost_jobs=cost_jobs,
         cost_total=total_cost,
+        broker_fee_purchase_isk=broker_fee_purchase_isk,
+        broker_fee_sales_isk=broker_fee_sales_isk,
+        sales_tax_isk=sales_tax_isk,
         product_typeid=product_typeid,
         product_name=get_item_name(product_typeid),
         product_buy_max=product_buy_max,

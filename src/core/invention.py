@@ -11,10 +11,10 @@ The module is split into two layers:
    - calculate_invention_cost — loads invention SDE params, skill bonus,
      datacores and prices, then delegates to the pure calculation.
 
-Chance formula (provisional, additive — to be revised during debugging):
-    chance = (base_chance + skill_bonus) * decryptor_multiplier
+Chance formula (multiplicative, verified on live data):
+    chance = clamp(base_chance * (1 + skill_bonus) * decryptor_multiplier, 0, 1)
 where base_chance = blueprint_products.probability (SDE) for the T1 BPC
-invention row.
+invention row (live check: 0.34 * (1 + 0.433 skills) * 1.5 Parity = 73.1%).
 """
 import logging
 from dataclasses import dataclass
@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional
 
 from src.db.db_manager import (
     get_connection,
-    get_invention_skill_bonus,
+    get_app_settings,
     get_materials_for_blueprint,
 )
 from src.db.market import get_prices_bulk, DEFAULT_REGION_ID
@@ -61,12 +61,13 @@ def compute_invention_chance(
     """
     Final invention chance.
 
-    Provisional additive formula (to be revised during debugging):
-        chance = (base_chance + skill_bonus) * decryptor_multiplier
+    Multiplicative formula (verified on live data: base 34% ×
+    (1 + 43.3% skills & implants) × Parity 1.5 = 73.1%):
+        chance = base_chance * (1 + skill_bonus) * decryptor_multiplier
 
     Result is clamped to [0, 1].
     """
-    chance = (base_chance + skill_bonus) * decryptor_multiplier
+    chance = base_chance * (1.0 + skill_bonus) * decryptor_multiplier
     return min(1.0, max(0.0, chance))
 
 
@@ -83,6 +84,7 @@ def compute_virtual_t2_bpc(
         decryptor_price: float = 0.0,
         t1_job_cost_per_attempt: float = 0.0,
         t2_runs_per_bpc: int = 1,
+        market_fee_multiplier: float = 1.0,
 ) -> VirtualT2BPC:
     """
     Pure VirtualT2BPC calculation. All inputs are numbers and dicts,
@@ -118,11 +120,17 @@ def compute_virtual_t2_bpc(
         )
 
     # 3. Cost of one attempt
+    # Market inputs (datacores + decryptor) carry the broker fee
+    # (market_fee_multiplier); the invention job cost is an installation
+    # fee (not a market transaction) and stays tax-free.
     datacore_cost = sum(
         float(datacore_prices.get(dc['typeid'], 0.0)) * float(dc['quantity'])
         for dc in datacores
     )
-    cost_per_attempt = t1_job_cost_per_attempt + datacore_cost + decryptor_price
+    cost_per_attempt = (
+        t1_job_cost_per_attempt
+        + (datacore_cost + decryptor_price) * market_fee_multiplier
+    )
 
     # 4. Expected cost
     expected_cost = cost_per_attempt / chance
@@ -282,9 +290,13 @@ def calculate_invention_cost(
     """
     Expected T2 BPC cost via invention of a T1 BPC.
 
-    Loads from the DB: invention params (SDE), skill_bonus
-    (invention_skills unless passed), datacores (SDE invention materials
-    of the T1 BP), datacore and decryptor prices. Then delegates to
+    Loads from the DB: invention params (SDE), the global Skills & Implants
+    invention bonus (app_settings, percent -> fraction; the per-BP
+    invention_skills table is a future refinement and is NOT read here —
+    it avoids double counting), datacores (SDE invention materials of the
+    T1 BP), datacore and decryptor prices. The broker fee (app_settings)
+    is applied to the MARKET part of the attempt cost (datacores +
+    decryptor); the invention job cost stays tax-free. Then delegates to
     compute_virtual_t2_bpc.
 
     Returns None if the T1 blueprint has no invention activity in SDE.
@@ -318,7 +330,11 @@ def calculate_invention_cost(
         )
 
     if skill_bonus is None:
-        skill_bonus = get_invention_skill_bonus(t1_bp_typeid)
+        # Global "Skills and Implants" bonus (percent in app_settings).
+        # Per-BP invention_skills is a future refinement, not read here.
+        skill_bonus = float(
+            get_app_settings().get('skills_implants_invention_bonus', 0.0) or 0.0
+        ) / 100.0
 
     # 4. Datacores (invention materials of the T1 BP)
     materials = get_materials_for_blueprint(t1_bp_typeid, 'invention')
@@ -353,7 +369,12 @@ def calculate_invention_cost(
         {dc['typeid']: dc['quantity'] for dc in datacores},
     )
 
-    # 6. Pure calculation
+    # 6. Broker fee on market inputs (datacores + decryptor)
+    broker_fee = float(
+        get_app_settings().get('broker_fee_percent', 0.0) or 0.0
+    ) / 100.0
+
+    # 7. Pure calculation
     return compute_virtual_t2_bpc(
         t1_bp_typeid=t1_bp_typeid,
         t2_bp_typeid=t2_bp_typeid,
@@ -366,4 +387,5 @@ def calculate_invention_cost(
         decryptor_price=decryptor_price,
         t1_job_cost_per_attempt=t1_job_cost_per_attempt,
         t2_runs_per_bpc=t2_runs_per_bpc,
+        market_fee_multiplier=1.0 + broker_fee,
     )

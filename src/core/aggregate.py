@@ -42,6 +42,7 @@ from src.db.db_manager import (
     get_job_cost,
     get_item_name,
     get_reaction_products_for_materials,
+    resolve_structure_me_bonus,
 )
 from src.db.market import DEFAULT_REGION_ID, get_prices_bulk
 from src.core.tree_builder import build_scenario_tree
@@ -157,6 +158,7 @@ def _build_plan_tree(plan: Dict[str, Any], ctx: Dict[str, Any], region_id: int):
     """Builds the production tree for one plan (invention-aware)."""
     strategy = get_plan_strategy(plan['id']) or None
     vol = ctx['volume']
+    bonus = resolve_structure_me_bonus(plan.get('structure_me_bonus_key'))
     return build_scenario_tree(
         bp_typeid=plan['blueprint_bp_typeid'],
         total_product_qty=max(1, int(vol.total_items)),
@@ -165,6 +167,7 @@ def _build_plan_tree(plan: Dict[str, Any], ctx: Dict[str, Any], region_id: int):
         strategy_map=strategy,
         region_id=region_id,
         jobs_root_override=vol.jobs_root,
+        structure_me_bonus=bonus,
     )
 
 

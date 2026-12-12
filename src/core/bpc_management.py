@@ -165,6 +165,7 @@ def get_scenario_by_id(scenario_id: int) -> Optional[Dict[str, Any]]:
         'product_typeid': plan['product_typeid'],
         'product_name': get_item_name(plan['product_typeid']),
         'activity': plan['activity'],
+        'structure_me_bonus_key': plan.get('structure_me_bonus_key', 'none'),
     }
 
 

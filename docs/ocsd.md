@@ -23,6 +23,11 @@ Overview → PoolReport (рендер пула активных планов). �
 ИСТИНЫ объёма плана — invention.derive_plan_volume (PlanVolume), общий для
 редактора, profit.py и агрегатора; это устранило расхождение чисел
 «редактор ↔ овервью».
+Далее закрыта краткосрочная задача вне roadmap: глобальные настройки
+(страница Settings) — налоги, ME-бонусы структур (4 категории, выбор per-plan
+комбобоксом «Structure ME bonus» в редакторе) и бонус навыков Skills &
+Implants к инвенту; бонусы подключены к tree_builder (материалы корня,
+после ME BPC) и к формуле шанса инвента.
 
 ## 2. Структура проекта
 
@@ -74,7 +79,8 @@ Overview → PoolReport (рендер пула активных планов). �
     │       ├── dialogs/new_bpc.py   # Создание BPC
     │       └── pages/
     │           ├── overview.py      # Пул-отчёт (PoolReport) + список планов
-    │           └── scenario_editor.py # Редактор планов (per-plan UI, T1+T2)
+    │           ├── scenario_editor.py # Редактор планов (per-plan UI, T1+T2)
+    │           └── settings_page.py # Глобальные настройки (налоги, бонусы)
     └── data/
         ├── sql/Blueprints.sqlite    # База данных
         ├── static/                  # SDE JSONL
@@ -132,7 +138,10 @@ PK (bp_typeid, kind), kind ∈ {bpo, bpc, reaction}:
 - production_plan: label UNIQUE, product_typeid, **run_count** (первичный
   объём: сколько раз BPC будет запущен ЦЕЛИКОМ), blueprint_bp_typeid +
   blueprint_kind, activity ∈ {manufacturing, reaction},
-  is_active = «план в пуле» (активных может быть много).
+  is_active = «план в пуле» (активных может быть много),
+  structure_me_bonus_key ∈ {none, t1_ships, upwell, t2_ships, drones_ammo}
+  (свойство плана; проценты резолвятся из app_settings при расчёте —
+  будущая автоматизация выбора категории подставит тот же ключ).
 - total_product_qty из схемы УДАЛЁН: объём вычисляется потребителями как
   run_count × runs_per_copy × product_quantity (единый источник —
   derive_plan_volume, см. 4.7.2).
@@ -146,8 +155,10 @@ PK (bp_typeid, kind), kind ∈ {bpo, bpc, reaction}:
   хранится — при загрузке T2-плана T1 BPC подбирается по runs-per-copy (иначе
   берётся первый доступный). Полное решение — колонка t1_bpc_id (отложено).
 - invention_skills: t1_bp_typeid → skill_bonus (заполняется вручную).
-- app_settings: одна строка — sales_tax_percent (2.5), broker_fee_percent (3.0).
-  Налоги глобальны, не per-plan.
+- app_settings: одна строка — sales_tax_percent (2.5), broker_fee_percent (3.0),
+  structure_me_bonus_t1/upwell/t2/drones (ME-бонусы структур, %),
+  skills_implants_invention_bonus (%). Всё глобально, не per-plan;
+  редактируется на странице Settings (UI).
 - decryptors: 8 декрипторов (захардкожены в setup_sql.py; эталонные данные
   перепроверены пользователем после инцидента рассинхрона — см. refactoring.md
   Known Issues 11). Будущее: импорт из SDE вместо хардкода.
@@ -210,6 +221,11 @@ buy_volume, sell_volume, buy_order_count, sell_order_count.
     per_JOB ребёнка = ceil(base × (1 − parent.me/100) × parent.max_runs)  # has_me=1
     per_JOB ребёнка = ceil(base × parent.max_runs)                         # has_me=0
 
+    Structure ME bonus (выбор плана, %): применяется ПОСЛЕ ME BPC и только
+    к материалам КОРНЕВОГО продукта: per_job × (1 − bonus/100);
+    EVE-исключение base==1 покрывает и бонус (ожидает живой верификации).
+    ME для компонентов/реакций — отдельная следующая история.
+
     EVE exception: если base == 1 (количество материала за ран равно 1),
     ME НЕ применяется: per_job = parent.max_runs. Проверено на Mobile
     Tractor Unit (ME 10): Wetware Mainframe и Small Tractor Beam I остаются
@@ -271,15 +287,23 @@ produce_price считается рекурсивно, нормализуетс�
 
 ### 4.7. Инвент (invention.py) — параметр плана, не узел дерева
 
-Шанс (аддитивная формула, ПРЕДВАРИТЕЛЬНАЯ — правится при отладке):
+Шанс (мультипликативная формула — верифицирована на живых данных):
 
-    chance = clamp(base_chance + skill_bonus, 0, 1) × decryptor_multiplier
+    chance = clamp(base_chance × (1 + skills_bonus) × decryptor_multiplier, 0, 1)
     base_chance = blueprint_products.probability (invention-строка T1 BPC)
-    skill_bonus = invention_skills.t1_bp_typeid (вручную)
+    skills_bonus = app_settings.skills_implants_invention_bonus / 100
+      (глобальный бонус Skills & Implants; пер-чертёжная таблица
+      invention_skills — будущая детализация, сейчас НЕ читается,
+      чтобы не было двойного счёта)
+    Живая сверка: 0.34 × (1 + 0.433) × 1.5 (Parity) = 73.1% —
+    совпадает с экраном «SUCCESS PROBABILITY PER RUN» в игре.
 
 Стоимость:
 
-    attempt_cost  = t1_invention_job_cost + Σ(dc_price × dc_qty) + decryptor_price
+    attempt_cost  = t1_invention_job_cost
+                    + (Σ(dc_price × dc_qty) + decryptor_price) × (1 + broker_fee)
+                    # брокерский сбор — на рыночную часть (датакоры + декриптор);
+                    # invention job cost — инсталляция, не рынок, без налога
     expected_cost = attempt_cost / chance                    # за одну T2 BPC
     attempts      = run_count × t1_bpc.max_runs              # T2-модель v0
     cost_bpc      = expected_cost × attempts                 # все попытки, сгоревшие тоже
@@ -366,11 +390,20 @@ PlanVolume:
                    + Σ nodes: job_cost(продукт узла) × jobs_node
                    ВАЖНО: множитель — ЧИСЛО ДЖОБОВ, не ранов!
                    Job cost уже является ценой полного запуска.
-    cost_total     = materials + bpc + jobs
+    cost_total     = materials + purchase_broker + bpc + jobs
+                     purchase_broker = cost_materials × broker_fee
+                     (брокерский сбор на рыночные закупки)
 
     revenue_net    = total_items × unit_product × (1 − sales_tax − broker_fee)/100
     profit         = revenue_net − cost_total
     margin         = profit / revenue_net × 100
+
+Модель налогов: sales_tax + broker_fee вычитаются с продажи продукта;
+broker_fee ТАКЖЕ берётся с рыночных закупок (материалы; датакоры/декриптор
+инвента — внутри attempt_cost). Job costs и BPC base_cost — не рыночные
+сделки (контракты/инсталляции), налог не применяется. ProfitReport несёт
+разбивку налогов в ISK (broker_fee_purchase_isk / broker_fee_sales_isk /
+sales_tax_isk) — GUI не пересчитывает налоги сам.
     bpc_shortage   = max(0, actual_runs_root − quantity × max_runs)
 
 total_items = run_count × runs_per_copy × product_quantity (вычисляется;
@@ -449,9 +482,37 @@ tests/test_aggregate_reactions.py.
     Delete неактивна, чекбокс снят): Save создаёт НОВЫЙ план, а не
     перезатирает открытый;
   - стратегия компонентов сохраняется и для T1-планов (set_component_strategy);
-  - свёрнутость ветвей (включая top-level) восстанавливается по стратегии.
+  - свёрнутость ветвей (включая top-level) восстанавливается по стратегии;
+  - комбобокс «Structure ME bonus» (под BPC): свойство плана (ключ в
+  production_plan); опции None + 4 категории; проценты резолвятся из
+  app_settings при расчёте; бонус применяется к материалам корня после ME BPC.
+- Страница Settings (внизу сайдбара): глобальные настройки — налоги
+  (sales tax / broker fee), 4 ME-бонуса структур, Skills & Implants
+  invention bonus; всё в app_settings, редактируется через UI.
 - Дерево: 5 колонок — Item / Quantity / Buy price / Sell price / Produce price
   (цены — за одну единицу, см. 4.5). UI на английском.
+- Блок Production economy: левый блок Product/Jobs — отдельно (как был);
+  правая часть — ДВЕ колонки «лейблы | числа», обе выровнены вправо.
+  Sell price (gross, зелёный акцент, без налогов) + разбивка Broker's fee /
+  Sales tax (название в колонке лейблов, сумма — в колонке чисел; зелёный
+  ТЁМНЫЙ акцент, 8pt italic); Materials (buy price, красный акцент, без
+  налогов) + Broker's fee на закупки (красный тёмный акцент, label+сумма
+  в своих колонках); BPC cost (синий); Job costs (оранжевый); PROFIT
+  (net + маржа %, зелёный/красный по знаку). Проценты налогов отображаются
+  форматом :g — точная ставка из БД без округления. Строка Invention убрана
+  (дублируется превью инвента над формой).
+- Цветовая семантика (конвенция): цены ЗАКУПКИ — красные оттенки
+  (AccentColorRed/_dark), цены ПРОДАЖИ — зелёные (AccentColorGreen/_dark),
+  BPC — синий (AccentColorBlue), производство/джобы — оранжевый
+  (AccentColorOrange), инвент — мятный (AccentColorMint). Правило: красить
+  только там, где уместно акцентировать и где важная для глаза информация
+  (Production economy, инвент-превью в редакторе — оно мятное и остаётся),
+  а не всё подряд.
+- Типографика и цвета стандартизированы: классы QSS в main.qss
+  (PageTitle / CardTitle / HintText / InfoText / InfoTitle / EcoStats /
+  PlaceholderText / ScenarioLink / ScenarioRow / #ProductCard / Separator)
+  и PALETTE в theme.py (AccentColorMint и др.); на страницах нет
+  хардкод-hex (debug_console — исключение, осознанно отложен).
 - Overview: сверху карточки пула (сводка, закупки, инвент, работы) из
   aggregate_active_plans(); ниже — все сохранённые планы по продуктам;
   клик по имени плана открывает его в редакторе. Агрегация обёрнута в
@@ -503,7 +564,8 @@ tests/test_aggregate_reactions.py.
   колонка t1_bpc_id, отложено).
 - Совместимый слой bpc_management («сценарии») — transitional, удаляется
   после перехода GUI на нативный API (blueprints.py / aggregate.py).
-- Формула шанса инвента аддитивная и предварительная.
+- Формула шанса инвента мультипликативная: base × (1 + skills) × dec_mult
+  (живая сверка: 34% × 1.433 × 1.5 = 73.1%).
 - Перебор при неполном заполнении джобы (и остаток T1 BPC после floor при
   инвенте) остаётся «в никуда» (без трекинга) — консервативно осознанно.
 - Декрипторы захардкожены в setup_sql; инцидент рассинхрона name↔typeid

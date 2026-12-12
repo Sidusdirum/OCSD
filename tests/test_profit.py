@@ -81,8 +81,13 @@ def test_profit_basic(db):
     assert report.revenue_net_default == pytest.approx(20000.0 * 0.945)
     assert report.cost_bpc == 0.0
     assert report.is_complete is True
-    expected_profit = 20000.0 * 0.945 - (500.0 + 100.0)
+    # broker fee applies to market purchases (materials): 500 * 3% = 15
+    expected_profit = 20000.0 * 0.945 - (500.0 * 1.03 + 100.0)
     assert report.profit == pytest.approx(expected_profit)
+    # tax breakdown (rates: sales tax 2.5%, broker 3.0% from app_settings)
+    assert report.broker_fee_purchase_isk == pytest.approx(15.0)
+    assert report.broker_fee_sales_isk == pytest.approx(600.0)
+    assert report.sales_tax_isk == pytest.approx(500.0)
 
 
 def test_profit_missing_prices(db):
@@ -323,17 +328,20 @@ def test_profit_invention_plan(db):
     _seed_price(db, 888, min_sell=5000.0)
 
     plan_id = _make_invention_plan(db)
-    dbm.set_invention_skill_bonus(500, 0.10)
+    # Global "Skills and Implants" invention bonus (percent in app_settings);
+    # the per-BP invention_skills table is a future refinement, not read here.
+    dbm.update_app_settings(skills_implants_invention_bonus=10.0)
 
     report = calculate_profit(
         tree=[], total_product_qty=10, product_typeid=888, scenario_id=plan_id,
     )
     assert report.is_invention is True
     assert report.invention_error is None
-    # chance = (0.34 + 0.10) * 1.0 = 0.44
-    assert report.invention_chance == pytest.approx(0.44)
-    # cost_per_attempt = 0 + 10*100 + 5*200 = 2000 -> expected = 2000/0.44
-    expected_bpc = 2000.0 / 0.44
+    # chance = 0.34 * (1 + 0.10) * 1.0 = 0.374
+    assert report.invention_chance == pytest.approx(0.374)
+    # market inputs (datacores) carry the broker fee: 2000 * 1.03 = 2060
+    # -> expected = 2060/0.374
+    expected_bpc = 2060.0 / 0.374
     assert report.invention_cost == pytest.approx(expected_bpc)
     # runs=10 >= qty=10 -> 1 attempt
     assert report.cost_bpc == pytest.approx(expected_bpc)
@@ -365,8 +373,8 @@ def test_profit_invention_with_decryptor(db):
     )
     # chance = 0.34 * 0.6 = 0.204
     assert report.invention_chance == pytest.approx(0.204)
-    # cost = 2000 + 1000 (decryptor) = 3000 -> expected = 3000/0.204
-    expected_bpc = 3000.0 / 0.204
+    # market inputs: 2000 (datacores) + 1000 (decryptor) = 3000 * 1.03 = 3090
+    expected_bpc = 3090.0 / 0.204
     # T2 BPC runs = 10 + 9 = 19 -> 1 attempt for 19 units
     assert report.cost_bpc == pytest.approx(expected_bpc)
 

@@ -12,6 +12,7 @@ PALETTE = {
     # Текст
     "TextPrimary":          "#dcdcdc",
     "TextSecondary":        "#888888",
+    "TextMuted":              "#aaaaaa",
     "TextHeader":           "#ffffff",
 
     # Акценты
@@ -23,7 +24,10 @@ PALETTE = {
     "AccentColorOrange_dark":"#b86f22",
     "AccentColorBlue":      "#2d6cdf",
     "AccentColorBlue_dark": "#1e4fa8",
-    "AccentColorBlueLight": "#5A95E8",
+    "AccentColorBlue_light": "#5A95E8",
+    "AccentColorMint":      "#08e8de",
+    "AccentColorMint_dark": "#06b3a9",
+    "AccentColorMint_light": "#5cf2ea",
 
     # Будущие акценты
     "AccentColorPink":      "#e91e63",

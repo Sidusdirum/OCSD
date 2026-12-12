@@ -94,8 +94,10 @@ def test_pool_sums_two_plans(db):
     materials = 5.0 * (200 * 1 + 200 * 2)
     # jobs: job cost per FULL job = 100; plan1: 1 job, plan2: 2 jobs
     job_costs = 100.0 * (1 + 2)
+    # broker fee on market purchases (materials): 3000 * 3% = 90
+    buy_broker = materials * 0.03
 
-    expected_profit = revenue_net - materials - job_costs
+    expected_profit = revenue_net - materials - buy_broker - job_costs
 
 
     # hard checks of key numbers
@@ -118,7 +120,7 @@ def test_pool_sums_two_plans(db):
 
     assert pool.profit == pytest.approx(expected_profit)
 
-    assert pool.cost_total == pytest.approx(materials + job_costs)
+    assert pool.cost_total == pytest.approx(materials + buy_broker + job_costs)
 
     # jobs aggregated by activity: runs = actual runs, cost = full-job costs
     assert pool.jobs["manufacturing"].runs == 60       # 20 + 40
@@ -186,9 +188,10 @@ def test_pool_invention_aggregated(db):
     #   attempts = run_count(1) * t1_bpc_runs(10) = 10
     #   t2_bpcs  = int(10 * 0.34) = 3  -> total_items = 3 * 10 * 20 = 600
     assert inv.attempts == 10
-    # chance = 0.34; cost per attempt = (10*100 + 5*200)/0.34 = 2000/0.34
+    # chance = 0.34; market inputs carry the broker fee:
+    # cost per attempt = (10*100 + 5*200) * 1.03 / 0.34 = 2060/0.34
     # expected_cost = cost per attempt * ALL attempts
-    assert inv.expected_cost == pytest.approx(10 * (2000.0 / 0.34))
+    assert inv.expected_cost == pytest.approx(10 * (2060.0 / 0.34))
     # datacores: qty per attempt * attempts
     assert inv.datacores == {1001: 100, 1002: 50}
 

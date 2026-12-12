@@ -14,18 +14,18 @@ from src.core.invention import (
 
 
 # ==========================================
-# compute_invention_chance (аддитивная формула)
+# compute_invention_chance (мультипликативная формула, живая верификация)
 # ==========================================
 
 def test_chance_basic():
-    # (0.34 + 0.0) * 1.0
+    # 0.34 * 1.0 * 1.0
     assert compute_invention_chance(0.34) == pytest.approx(0.34)
 
-    # аддитивный скилл-бонус
-    assert compute_invention_chance(0.34, skill_bonus=0.20) == pytest.approx(0.54)
+    # скилл-бонус как множитель (1 + bonus): 0.34 * 1.2 = 0.408
+    assert compute_invention_chance(0.34, skill_bonus=0.20) == pytest.approx(0.408)
 
-    # декриптор-множитель поверх аддитивной базы
-    assert compute_invention_chance(0.34, 0.20, 1.5) == pytest.approx(0.81)
+    # декриптор-множитель: 0.34 * 1.2 * 1.5 = 0.612
+    assert compute_invention_chance(0.34, 0.20, 1.5) == pytest.approx(0.612)
 
 
 def test_chance_clamped_to_unit():
@@ -89,10 +89,10 @@ def test_virtual_bpc_with_decryptor():
         datacore_prices={1001: 1.0},
         decryptor_price=500.0,
     )
-    # chance = (0.34 + 0.10) * 0.6 = 0.264
-    assert result.success_chance == pytest.approx(0.264)
+    # chance = 0.34 * (1 + 0.10) * 0.6 = 0.2244
+    assert result.success_chance == pytest.approx(0.2244)
     # cost = 10*1 + 500 = 510
-    assert result.expected_cost == pytest.approx(510 / 0.264)
+    assert result.expected_cost == pytest.approx(510 / 0.2244)
     # runs = 10 + 9 = 19, me = 2 + (-2) = 0, te = 4 + 2 = 6
     assert result.runs == 19
     assert result.me == 0
@@ -127,7 +127,8 @@ def test_virtual_bpc_runs_never_below_one():
 
 
 def test_virtual_bpc_skill_pushes_chance_to_one():
-    result = compute_virtual_t2_bpc(**_kwargs(skill_bonus=1.0))
+    # 0.34 * (1 + 2.0) = 1.02 -> clamp 1.0
+    result = compute_virtual_t2_bpc(**_kwargs(skill_bonus=2.0))
     assert result.success_chance == 1.0
     # cost_per_attempt = 0, chance = 1.0 → expected_cost = 0
     assert result.expected_cost == pytest.approx(0.0)

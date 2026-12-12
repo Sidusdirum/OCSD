@@ -6,6 +6,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QIntValidator, QDoubleValidator
 
 from src.db.db_manager import create_user_bpc
+from src.gui.theme import PALETTE
 
 
 class NewBPCDialog(QDialog):
@@ -41,7 +42,8 @@ class NewBPCDialog(QDialog):
 
         self.input_product = QLineEdit(self.product_name)
         self.input_product.setReadOnly(True)
-        self.input_product.setStyleSheet("color: #888888;")
+        self.input_product.setStyleSheet(
+            f"color: {PALETTE['TextSecondary']};")
         form_layout.addWidget(self.input_product, 0, 1, 1, 5)
 
         # Runs, ME, TE
@@ -79,7 +81,8 @@ class NewBPCDialog(QDialog):
         form_layout.addWidget(self.input_cost, 2, 1)
 
         lbl_hint = QLabel("Calculate copy from BPO")
-        lbl_hint.setStyleSheet("color: #2d6cdf; font-style: italic;")
+        lbl_hint.setStyleSheet(
+            f"color: {PALETTE['AccentColorBlue']}; font-style: italic;")
         form_layout.addWidget(lbl_hint, 2, 2, 1, 4)
 
         layout.addLayout(form_layout)
