@@ -64,7 +64,7 @@ def test_virtual_bpc_no_decryptor():
         **_kwargs(),
         datacores=[{'typeid': 1001, 'quantity': 100}, {'typeid': 1002, 'quantity': 50}],
         datacore_prices={1001: 2.0, 1002: 3.0},
-        t1_job_cost_per_attempt=50.0,
+        invention_run_price=50.0,
     )
     assert isinstance(result, VirtualT2BPC)
     assert result.success_chance == pytest.approx(0.34)

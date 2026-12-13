@@ -136,7 +136,7 @@ def print_profit_report(report: ProfitReport, price_mode: str = "default") -> No
     print(f"   Затраты:")
     print(f"     ├─ Материалы:               {report.cost_materials:>15,.0f}")
     print(f"     ├─ Стоимость BPC:           {report.cost_bpc:>15,.0f}")
-    print(f"     └─ Стоимость работ:         {report.cost_jobs:>15,.0f}")
+    print(f"     └─ Стоимость работ:         {report.cost_runs:>15,.0f}")
     print(f"   ИТОГО затрат:                 {report.cost_total:>18,.0f}")
     print("   " + "-" * 50)
 

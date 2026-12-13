@@ -17,21 +17,34 @@ def _virtual(runs=10, me=2, chance=0.5):
 
 
 def test_t1_volume():
+    # run-centric: run_count = number of RUNS. 40 runs, copy holds 20
+    # runs/launch -> 2 launches; pq=20 -> 800 items.
     vol = derive_plan_volume(
-        run_count=2, product_quantity=20, bpc_max_runs=20, bpc_me=5)
+        run_count=40, product_quantity=20, bpc_max_runs=20, bpc_me=5)
     assert vol.is_invention is False
     assert vol.runs_per_copy == 20
+    assert vol.runs_per_job == 20          # defaults to the copy's max_runs
     assert vol.me == 5
-    assert vol.total_items == 2 * 20 * 20
-    assert vol.jobs_root == 2
+    assert vol.total_items == 40 * 20
+    assert vol.jobs_root == 2              # ceil(40 / 20)
     assert vol.attempts == 0
     assert vol.t2_bpcs == 0
 
 
-def test_t2_volume_full_output():
-    # run_count=5 T1 launches, 10 runs each -> 50 attempts, chance 0.5 -> 25 BPCs
+def test_t1_runs_per_job_partial_launch():
+    # 5 runs, 2 runs per launch -> ceil(5/2) = 3 launches (last partial).
     vol = derive_plan_volume(
-        run_count=5, product_quantity=20, t1_bpc_runs=10,
+        run_count=5, product_quantity=1, bpc_max_runs=10, runs_per_job=2)
+    assert vol.runs_per_job == 2
+    assert vol.jobs_root == 3
+    assert vol.total_items == 5
+
+
+def test_t2_volume_full_output():
+    # run-centric: an invention run = 1 attempt. run_count=50 -> 50 attempts,
+    # chance 0.5 -> 25 T2 BPCs; virtual runs=10, pq=20 -> 25*10*20 items.
+    vol = derive_plan_volume(
+        run_count=50, product_quantity=20,
         virtual=_virtual(runs=10, me=2, chance=0.5))
     assert vol.is_invention is True
     assert vol.attempts == 50
@@ -46,7 +59,7 @@ def test_t2_volume_full_output():
 def test_t2_volume_floors_bpcs():
     # 3 attempts * 0.3 = 0.9 -> 0 BPCs (floor, conservative)
     vol = derive_plan_volume(
-        run_count=3, product_quantity=1, t1_bpc_runs=1,
+        run_count=3, product_quantity=1,
         virtual=_virtual(runs=1, me=2, chance=0.3))
     assert vol.attempts == 3
     assert vol.t2_bpcs == 0

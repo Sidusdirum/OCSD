@@ -20,8 +20,8 @@ Model (top-down):
     applied AFTER the BPC ME to the ROOT product's materials only
     (per-node ME bonuses are a separate future story).
   - Job COSTS are not stored on nodes or blueprints: they are a property of
-    the produced item (production_job_costs table, keyed by product +
-    location). profit.py resolves them via get_job_cost(node.product_typeid).
+    the produced item (run_costs table, keyed by product +
+    location). profit.py resolves them via get_run_price(node.product_typeid).
   - Reactions: a material without a manufacturing blueprint but with a
     reaction recipe becomes an activity='reaction' node (has_me=0);
     its children are the recipe's raw materials (purchased). Reaction raw
@@ -119,12 +119,14 @@ def _node_bp_params(child_bp_typeid: int) -> Dict[str, Any]:
     if entry:
         me = entry['me']
         max_runs = entry['max_runs']
+        base_cost = entry.get('base_cost', 0.0) or 0.0
     else:
-        me, max_runs = 0, 1
+        me, max_runs, base_cost = 0, 1, 0.0
 
     return {
         "me": me,
         "max_runs": max_runs,
+        "base_cost": base_cost,
         "product_quantity": product_quantity,
         "has_me": has_me,
     }
@@ -153,6 +155,8 @@ def _build_nodes(
     me_factor = (1.0 - ctx['me'] / 100.0) if ctx['has_me'] else 1.0
     bonus = ctx.get('structure_bonus', 0.0)
     bonus_factor = (1.0 - bonus / 100.0) if (ctx['has_me'] and bonus > 0) else 1.0
+    # Launch size for this blueprint's materials (runs per job).
+    runs_per_job = ctx.get('runs_per_job', ctx['max_runs'])
 
     mat_ids = list(materials.keys())
     name_map = get_item_names_bulk(mat_ids)
@@ -171,10 +175,10 @@ def _build_nodes(
         # The structure ME bonus follows the same rule (to be verified on
         # live data; per-node ME is a separate story).
         if ctx['has_me'] and base == 1 and (ctx['me'] > 0 or bonus > 0):
-            per_job = ctx['max_runs']
+            per_job = runs_per_job
         else:
             per_job = math.ceil(
-                base * me_factor * bonus_factor * ctx['max_runs'])
+                base * me_factor * bonus_factor * runs_per_job)
         qty = per_job * ctx['jobs']
 
         produce_self = True
@@ -205,12 +209,16 @@ def _build_nodes(
             # --- manufacturing node with own blueprint ---
             params = _node_bp_params(child_bp)
             pq = params['product_quantity'] or 1
-            jobs_node = max(1, math.ceil(qty / (params['max_runs'] * pq)))
-            actual_runs = jobs_node * params['max_runs']
+            # Node launch size: runs_per_job defaults to the copy's max_runs
+            # (explicit per-node runs_per_job is a Global-tree concern).
+            child_runs_per_job = params['max_runs']
+            jobs_node = max(1, math.ceil(qty / (child_runs_per_job * pq)))
+            actual_runs = jobs_node * child_runs_per_job
 
             node.update({
                 "me": params['me'],
                 "max_runs": params['max_runs'],
+                "base_cost": params['base_cost'],
                 "product_quantity": pq,
                 "jobs_needed": jobs_node,
                 "actual_runs": actual_runs,
@@ -232,6 +240,7 @@ def _build_nodes(
                         {
                             "me": params['me'],
                             "max_runs": params['max_runs'],
+                            "runs_per_job": child_runs_per_job,
                             "has_me": params['has_me'],
                             "jobs": jobs_node,
                         },
@@ -337,6 +346,7 @@ def build_scenario_tree(
         total_product_qty: int,
         me: int,
         bpc_max_runs: int,
+        runs_per_job: Optional[int] = None,
         strategy_map: Optional[Dict[int, bool]] = None,
         depth_limit: int = 6,
         region_id: int = DEFAULT_REGION_ID,
@@ -350,8 +360,9 @@ def build_scenario_tree(
       - if jobs_root_override is given (plan's run_count): exactly that
         many jobs - the BPC is always run fully, no ceil-splitting;
       - otherwise derived from volume:
-        ceil(total_product_qty / (bpc_max_runs * root_product_quantity)).
-    Root me / bpc_max_runs come from the caller (editor form — transitional).
+        ceil(total_product_qty / (runs_per_job * root_product_quantity)).
+    Root me / bpc_max_runs / runs_per_job come from the caller (editor form
+    — transitional); runs_per_job defaults to bpc_max_runs (full launch).
     """
 
     if not 0 <= me <= 20:
@@ -364,6 +375,14 @@ def build_scenario_tree(
     if total_product_qty < 1:
         raise ValueError("total_product_qty must be >= 1")
 
+    # Launch size (runs per job). Explicit run-model input; defaults to the
+    # copy's max_runs (full launch). Stage 6 will allow runs_per_job < max_runs.
+    eff_runs_per_job = runs_per_job if runs_per_job is not None else bpc_max_runs
+    if not 1 <= eff_runs_per_job <= bpc_max_runs:
+        raise ValueError(
+            f"runs_per_job out of range: {runs_per_job} "
+            f"(must be 1..{bpc_max_runs})")
+
     root_sde = get_blueprint_row(bp_typeid, ACTIVITY_MANUFACTURING)
     root_pq = (root_sde['product_quantity'] or 1) if root_sde else 1
     root_has_me = (root_sde['has_me'] if root_sde and root_sde['has_me'] is not None else 1)
@@ -372,11 +391,12 @@ def build_scenario_tree(
         # Explicit run count from the plan: the BPC is always run fully
         jobs_root = max(1, int(jobs_root_override))
     else:
-        jobs_root = math.ceil(total_product_qty / (bpc_max_runs * root_pq))
+        jobs_root = math.ceil(total_product_qty / (eff_runs_per_job * root_pq))
 
     ctx = {
         "me": me,
         "max_runs": bpc_max_runs,
+        "runs_per_job": eff_runs_per_job,
         "has_me": root_has_me,
         "jobs": jobs_root,
         "structure_bonus": structure_me_bonus,

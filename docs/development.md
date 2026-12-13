@@ -5,7 +5,8 @@ Known Issues и статус. Бывший `refactoring.md` — рефактор
 завершён, проект перешёл на фазный путь.
 
 Нумерация фазовых документов привязана к версиям приложения:
-`5_Run_model.md` (фаза Run-model), `6_Global_tree.md` (фаза Global-tree).
+`5_Run_model.md` (фаза Run-model), `6_Data_reform.md` (фаза Data-reform),
+`7_Global_tree.md` (фаза Global-tree).
 Архитектура и формулы — `ocsd.md`; контекст между сессиями — `handoff.md`;
 роли и правила совместной работы — `skills.md`.
 
@@ -47,7 +48,7 @@ Known Issues и статус. Бывший `refactoring.md` — рефактор
 
 Рефакторинг завершён. Дальше — путь по фазам (привязка к версиям приложения).
 
-### Фаза 5 — Run-model (ТЕКУЩАЯ) → `5_Run_model.md`
+### Фаза 5 — Run-model (ЗАВЕРШЕНА) → `5_Run_model.md`
 Ран-центричная модель: ран = атом денег/выхода; запуск = группировка с ceil
 на запуск; run_price per-activity (manufacturing / invention / reaction);
 раны + МЕ компонентов (боль #3); явный runs_per_job (ослабление «всегда на
@@ -57,7 +58,15 @@ per-plan + сводка-заготовка в редакторе (display-only);
 base_cost компонентов (постараться); мин. инвент-детализация (опционально).
 Копирование — вне scope. Налоги не трогаем.
 
-### Фаза 6 — Global-tree (следующая) → `6_Global_tree.md`
+### Фаза 6 — Data-reform (следующая) → `6_Data_reform.md`
+Разделение единой БД на три (Main.sqlite — пользовательские данные /
+SDE.sqlite — справочники SDE / Market.sqlite — маркет) + переименование
+Blueprints.sqlite → Main.sqlite. Мотив: обновлять SDE/market, не трогая
+пользовательские данные (сейчас setup_sql дропает всё). Инфраструктурная
+фаза — делаем ДО Global-tree (чтобы фаза 7 строилась на разделённых БД).
+Решения — 6_Data_reform.md §8.
+
+### Фаза 7 — Global-tree → `7_Global_tree.md`
 Экран Blueprints (оживает как UI) + классификация T2-компонентов через
 иерархию items→groups→categories + склад / глобальный неттинг (вариант A)
 с впитыванием пулинга реакций + слои компонентов.
@@ -75,18 +84,19 @@ base_cost компонентов (постараться); мин. инвент-
 
 ## 2. Известные решения и компромиссы
 
-1. Объём плана — run_count (число полных запусков). total_product_qty удалён
-   из схемы; consumers вычисляют его. Перебор неполной джобы пока «в никуда»
-   (без трекинга) — в Run-model минимизируется ранами per-plan, сквозной
-   неттинг — в Global-tree. Для T2 остаток ёмкости T1 BPC после floor(t2_bpcs)
-   — тот же консервативный принцип.
+1. Объём плана — run_count (число РАНов; запуски производны: jobs =
+   ceil(run_count / runs_per_job)). total_product_qty удалён из схемы;
+   consumers вычисляют его (derive_plan_volume). Перебор неполного запуска
+   пока «в никуда» (без трекинга) — в Run-model минимизируется ранами
+   per-plan, сквозной неттинг — в Global-tree. Для T2 остаток ёмкости T1 BPC
+   после floor(t2_bpcs) — тот же консервативный принцип.
 2. стоимость работы: в Run-model переход на run_price per-activity (линейно
    по ранам). Earlier — цена полного запуска (production_job_costs); аргумент
    «SCC/installation fee за инсталляцию» снят проверкой в игре: деньги и
    налоги линейны по ранам (10 джоб×1 ран = 1 джоба×10 ранов).
-3. production_job_costs keyed by (product, location_key='default') — цена
-   живёт дольше планов, SCC-ready. В Run-model трансформируется в run_price
-   per-activity (переименование/перенос ключа).
+3. Стоимость работ — свойство ПРЕДМЕТА (живёт дольше планов, SCC-ready):
+   run_costs keyed by (typeid, activity, location_key='default'); цена =
+   run_price per-activity (раньше — production_job_costs, цена полного запуска).
 4. Инвент — параметр плана, не узел дерева. Детализация attempt_cost
    (invention run cost / датакоры / декриптор / broker) — минимально в
    Run-model (бесплатный побочный продукт run_price), полная строка «Invention
@@ -118,16 +128,20 @@ base_cost компонентов (постараться); мин. инвент-
 ## 3. Текущий статус
 
 - Рефакторинг модели данных ЗАВЕРШЁН (production_plan / blueprint /
-  plan_strategy / plan_invention / production_job_costs / app_settings).
+  plan_strategy / plan_invention / run_costs / app_settings).
 - Реализовано и принято на живых данных: единый источник объёма
   (derive_plan_volume), PlanEditor (T1+T2), Overview → PoolReport, пулинг
   реакций, настройки (налоги / ME-бонусы структур / Skills & Implants
   invention bonus), формула шанса инвента (мультипликативная, 73.1%),
   налоговая модель (broker fee на закупки + разбивка в ISK), Production
   economy с разбивкой налогов, стандартилизация палитры/типографики.
-- Текущая фаза: **Run-model** (см. `5_Run_model.md`). Дизайн-обсуждение проведено,
-  кода ещё нет.
-- Тесты: 125 passed. Живая БД пересоздана пользователем под новую схему.
+- Текущая фаза: **Run-model** — РЕАЛИЗОВАН (код + тесты). Деньги линейны по
+  ранам: cost = run_count × run_price (per-activity), а не по ёмкости запусков;
+  шаги 9 (разбивка attempt_cost) и 10 (base_cost компонентов) сделаны;
+  reaction run cost — activity='reaction', за ран. Поле runs_per_job в UI
+  УБРАНО (решение пользователя), backend-поддержка инертна (дефолт max_runs).
+- Тесты: 133 passed. Live-БД под новую схему run-model (run_costs и др.) ещё
+  НЕ пересоздана — это Этап 8 (setup_sql → setup_staticdata → setup_marketdata).
 
 ---
 
@@ -171,12 +185,20 @@ base_cost компонентов (постараться); мин. инвент-
     множителя джобов между profit и aggregate; build_scenario_tree для
     reaction-корня → пустое дерево (блокер, устарел); при нескольких BP на
     реакцию молча берётся reactions[0] — нужен явный выбор рецепта.
+16. Материалы на полные запуски vs выручка на фактические раны: при
+    run_count, не кратном max_runs, материалы идут на ёмкость (jobs ×
+    max_runs, ceil per-launch), а выпуск/выручка — на фактические
+    run_count × pq (пример: 45/20 → материалы на 60 ранов, выручка с 45).
+    Причина: materials.ceil per-launch (полный запуск), output = run_count ×
+    pq. Пока НЕ критично (решение пользователя); фикс позже: свести
+    материалы к фактическому выпуску (частичный последний запуск) или явно
+    учитывать surplus (surplus → склад, Global-tree).
 
 ---
 
 ## 5. Тесты
 
-`python -m pytest tests/ -v` — ожидается всё зелёное (сейчас 125).
+`python -m pytest tests/ -v` — ожидается всё зелёное (сейчас 133).
 Файлы: test_db_manager (+step2/step3), test_invention, test_plan_volume,
 test_tree_builder (+_nodes), test_profit, test_aggregate (+_reactions),
 test_blueprints, test_bpc_management, test_job_costs, test_structure_bonus,

@@ -14,8 +14,8 @@ from src.db.db_manager import (
     list_user_bpcs_for_bp_with_source,
     get_blueprint_row,
     get_item_name,
-    get_job_cost,
-    set_job_cost,
+    get_run_price,
+    set_run_price,
     update_production_plan,
     set_plan_active,
     get_invention_info_for_t2_product,
@@ -177,8 +177,8 @@ class ScenarioEditorPage(QWidget):
         self.lbl_bpc_hint.setProperty("class", "HintText")
         form_layout.addWidget(self.lbl_bpc_hint, 3, 1, 1, 3)
 
-        # Row: Run count (input) + derived items hint
-        self.lbl_run_count = QLabel("Run count:")
+        # Row: Runs (input) + derived items hint
+        self.lbl_run_count = QLabel("Runs:")
         form_layout.addWidget(self.lbl_run_count, 4, 0)
         self.input_run_count = QLineEdit("1")
         self.input_run_count.setValidator(QIntValidator(1, 100000, self))
@@ -190,27 +190,27 @@ class ScenarioEditorPage(QWidget):
         self.lbl_items_hint.setProperty("class", "HintText")
         form_layout.addWidget(self.lbl_items_hint, 4, 2, 1, 2)
 
-        # Row: Job cost (price of ONE FULL job)
-        self.lbl_job_cost = QLabel("Job cost:")
-        form_layout.addWidget(self.lbl_job_cost, 5, 0)
+        # Row: Run price (work cost of ONE run)
+        self.lbl_run_price = QLabel("Run price:")
+        form_layout.addWidget(self.lbl_run_price, 5, 0)
         self.input_cost = QLineEdit("0.00")
         self.input_cost.setValidator(QDoubleValidator(0.0, 1e15, 2, self))
         form_layout.addWidget(self.input_cost, 5, 1)
         self.input_cost.textChanged.connect(self._trigger_realtime_update)
 
         # Row: Invention job cost (T2 only; price of ONE invention job)
-        self.lbl_inv_job_cost = QLabel("Invention job cost:")
-        self.lbl_inv_job_cost.setVisible(False)
-        form_layout.addWidget(self.lbl_inv_job_cost, 6, 0)
-        self.input_inv_job_cost = QLineEdit("0.00")
-        self.input_inv_job_cost.setValidator(QDoubleValidator(0.0, 1e15, 2, self))
-        self.input_inv_job_cost.setVisible(False)
-        form_layout.addWidget(self.input_inv_job_cost, 6, 1)
-        self.input_inv_job_cost.textChanged.connect(self._trigger_realtime_update)
+        self.lbl_inv_run_price = QLabel("Invention run price:")
+        self.lbl_inv_run_price.setVisible(False)
+        form_layout.addWidget(self.lbl_inv_run_price, 6, 0)
+        self.input_inv_run_price = QLineEdit("0.00")
+        self.input_inv_run_price.setValidator(QDoubleValidator(0.0, 1e15, 2, self))
+        self.input_inv_run_price.setVisible(False)
+        form_layout.addWidget(self.input_inv_run_price, 6, 1)
+        self.input_inv_run_price.textChanged.connect(self._trigger_realtime_update)
 
         self.lbl_form_hint = QLabel(
-            "Run count = how many times the BPC is launched fully;\n"
-            "Job cost = price of ONE full job (all runs of that job)."
+            "Runs = number of blueprint passes to run;\n"
+            "Run price = work cost of ONE run (linear with runs)."
         )
         self.lbl_form_hint.setProperty("class", "HintText")
         form_layout.addWidget(self.lbl_form_hint, 5, 2, 1, 2)
@@ -372,9 +372,9 @@ class ScenarioEditorPage(QWidget):
         self.combo_bpc.setCurrentIndex(target if target is not None else 0)
 
 
-    def _parse_inv_job_cost(self) -> float:
+    def _parse_inv_run_price(self) -> float:
         try:
-            return float(self.input_inv_job_cost.text() or 0.0)
+            return float(self.input_inv_run_price.text() or 0.0)
         except ValueError:
             return 0.0
 
@@ -393,7 +393,7 @@ class ScenarioEditorPage(QWidget):
             return calculate_invention_cost(
                 t1_bp_typeid=t1_bp,
                 decryptor_typeid=self.combo_decryptor.currentData(),
-                t1_job_cost_per_attempt=self._parse_inv_job_cost(),
+                invention_run_price=self._parse_inv_run_price(),
             )
         except ValueError as exc:
             _debug(f"invention not computable: {exc}")
@@ -411,10 +411,8 @@ class ScenarioEditorPage(QWidget):
             virtual = self._safe_virtual_t2()
             if virtual is None:
                 return None
-            t1_runs = int(self._bpc_data.get('max_runs', 1) or 1)
             return derive_plan_volume(
-                run_count=run_count, product_quantity=pq,
-                t1_bpc_runs=t1_runs, virtual=virtual)
+                run_count=run_count, product_quantity=pq, virtual=virtual)
         return derive_plan_volume(
             run_count=run_count, product_quantity=pq,
             bpc_max_runs=int(self._bpc_data.get('max_runs', 1) or 1),
@@ -523,7 +521,7 @@ class ScenarioEditorPage(QWidget):
         return {
             "t1_bp_typeid": t1_bp,
             "decryptor_typeid": self.combo_decryptor.currentData(),
-            "t1_invention_job_cost_per_run": self._parse_inv_job_cost(),
+            "t1_invention_run_price": self._parse_inv_run_price(),
         }
 
     # ==========================================
@@ -547,25 +545,25 @@ class ScenarioEditorPage(QWidget):
         """Switches field labels between T1 and T2 modes."""
         if self._invention:
             self.lbl_bpc_field.setText("T1 BPC:")
-            self.lbl_run_count.setText("Invention run count:")
-            self.lbl_job_cost.setText("T2 job cost:")
-            self.lbl_inv_job_cost.setVisible(True)
-            self.input_inv_job_cost.setVisible(True)
+            self.lbl_run_count.setText("Invention runs:")
+            self.lbl_run_price.setText("T2 run price:")
+            self.lbl_inv_run_price.setVisible(True)
+            self.input_inv_run_price.setVisible(True)
             self.lbl_form_hint.setText(
-                "Invention run count = how many times the T1 BPC is run fully\n"
-                "(each run = invention attempts, see chance above);\n"
-                "T2 job cost = price of ONE full T2 manufacturing job;\n"
-                "Invention job cost = price of ONE invention job (T1 item)."
+                "Invention runs = number of T1 BPC runs\n"
+                "(each run = 1 invention attempt, see chance above);\n"
+                "T2 run price = manufacturing work cost per T2 run;\n"
+                "Invention run price = invention work cost per T1 run."
             )
         else:
             self.lbl_bpc_field.setText("BPC:")
-            self.lbl_run_count.setText("Run count:")
-            self.lbl_job_cost.setText("Job cost:")
-            self.lbl_inv_job_cost.setVisible(False)
-            self.input_inv_job_cost.setVisible(False)
+            self.lbl_run_count.setText("Runs:")
+            self.lbl_run_price.setText("Run price:")
+            self.lbl_inv_run_price.setVisible(False)
+            self.input_inv_run_price.setVisible(False)
             self.lbl_form_hint.setText(
-                "Run count = how many times the BPC is launched fully;\n"
-                "Job cost = price of ONE full job (all runs of that job)."
+                "Runs = number of blueprint passes to run;\n"
+                "Run price = work cost of ONE run (linear with runs)."
             )
 
     def _update_derived_info(self):
@@ -595,7 +593,7 @@ class ScenarioEditorPage(QWidget):
             self.lbl_items_hint.setText(f"→ items will be produced: {self._total_items():,}")
             self.lbl_bpc_info.setText(
                 f"Runs per copy: {self._runs_per_copy()}   |   "
-                f"Items per job: {self._runs_per_copy() * self._product_quantity():,}"
+                f"Items per launch: {self._runs_per_copy() * self._product_quantity():,}"
             )
 
     def _tree_signature(self):
@@ -663,8 +661,8 @@ class ScenarioEditorPage(QWidget):
 
         # Default invention job cost: stored job cost of the T1 item
         t1_item = info.get('t1_product_typeid')
-        self.input_inv_job_cost.setText(
-            f"{get_job_cost(t1_item):.2f}" if t1_item else "0.00"
+        self.input_inv_run_price.setText(
+            f"{get_run_price(t1_item):.2f}" if t1_item else "0.00"
         )
 
         skills_pct = float(
@@ -732,7 +730,7 @@ class ScenarioEditorPage(QWidget):
         _debug(f"product selected: id={self.current_product_id} bp={self.current_bp_typeid}")
 
         # Load the stored job cost for this item's job
-        self.input_cost.setText(f"{get_job_cost(self.current_product_id):.2f}")
+        self.input_cost.setText(f"{get_run_price(self.current_product_id):.2f}")
 
         self._detect_invention()
         self._load_bpcs_for_product()
@@ -953,10 +951,16 @@ class ScenarioEditorPage(QWidget):
                 # Display-only invention inputs (NOT in the calc tree)
                 tree = tree + self._invention_input_nodes(nums)
             else:
-                runs_per_copy = self._runs_per_copy()
-                me = self._effective_me()
-                jobs_root = self._parse_run_count()
-                total = self._total_items()
+                # Same source as the calc tree: PlanVolume. run_count is
+                # RUNS; jobs_root = ceil(run_count / runs_per_job) comes
+                # from derive_plan_volume. (Passing run_count directly as
+                # jobs_root is the pre-run-model semantics — it rendered
+                # the tree as if every run were a full launch.)
+                vol = self._plan_volume()
+                runs_per_copy = vol.runs_per_copy
+                me = vol.me
+                jobs_root = vol.jobs_root
+                total = vol.total_items
                 tree = build_scenario_tree(
                     bp_typeid=self.current_bp_typeid,
                     total_product_qty=total,
@@ -1029,9 +1033,9 @@ class ScenarioEditorPage(QWidget):
             return
 
         try:
-            job_cost = float(self.input_cost.text() or 0.0)
+            run_price = float(self.input_cost.text() or 0.0)
         except ValueError:
-            QMessageBox.warning(self, "Error", "Check the Job cost field.")
+            QMessageBox.warning(self, "Error", "Check the Run price field.")
             return
 
         run_count = self._parse_run_count()
@@ -1039,7 +1043,8 @@ class ScenarioEditorPage(QWidget):
         try:
             if self._invention:
                 # --- T2 plan with invention block ---
-                # run_count here = full launches of the T1 BPC.
+                # Run model: run_count = invention runs (attempts);
+                # derive_plan_volume turns them into T2 BPCs.
                 t1_bp = self._current_t1_bp_typeid()
                 if t1_bp is None:
                     QMessageBox.warning(
@@ -1060,8 +1065,8 @@ class ScenarioEditorPage(QWidget):
                 inv_params = {
                     "t1_bp_typeid": t1_bp,
                     "t1_bpc_runs": int(bpc.get('max_runs', 1) or 1),
-                    "t1_invention_job_cost_per_run": self._parse_inv_job_cost(),
-                    "t2_manufacturing_job_cost_per_run": job_cost,
+                    "t1_invention_run_price": self._parse_inv_run_price(),
+                    "t2_manufacturing_run_price": run_price,
                     "datacore_a_typeid": dc_ids[0],
                     "datacore_a_qty": int(materials[dc_ids[0]]),
                     "datacore_b_typeid": dc_ids[1],
@@ -1121,7 +1126,7 @@ class ScenarioEditorPage(QWidget):
                     label=label,
                     run_count=run_count,
                     user_bpc_id=bpc['id'],
-                    job_cost_per_job=job_cost,
+                    run_price=run_price,
                 )
                 update_production_plan(
                     new_id,
@@ -1142,9 +1147,9 @@ class ScenarioEditorPage(QWidget):
                 )
             else:
                 # Existing plan: Save must UPDATE, not only create.
-                # - job cost is an item property (production_job_costs);
+                # - job cost is an item property (run_costs);
                 # - run_count / label are production_plan fields.
-                set_job_cost(self.current_product_id, job_cost)
+                set_run_price(self.current_product_id, run_price)
 
                 update_production_plan(
                     self.current_scenario_id,
@@ -1157,7 +1162,7 @@ class ScenarioEditorPage(QWidget):
                     set_component_strategy(self.current_scenario_id, tid, produce)
                 _debug(
                     f"plan #{self.current_scenario_id} updated: "
-                    f"run_count={run_count}, job_cost={job_cost:.2f}"
+                    f"run_count={run_count}, run_price={run_price:.2f}"
                 )
 
                 QMessageBox.information(
@@ -1205,10 +1210,10 @@ class ScenarioEditorPage(QWidget):
             self.combo_decryptor.clear()
             self.wid_invention.setVisible(False)
             self.lbl_bpc_field.setText("BPC:")
-            self.lbl_run_count.setText("Run count:")
-            self.lbl_job_cost.setText("Job cost:")
-            self.lbl_inv_job_cost.setVisible(False)
-            self.input_inv_job_cost.setVisible(False)
+            self.lbl_run_count.setText("Runs:")
+            self.lbl_run_price.setText("Run price:")
+            self.lbl_inv_run_price.setVisible(False)
+            self.input_inv_run_price.setVisible(False)
             self.lbl_bpc_hint.setText("Select BPC or create new")
             self.input_run_count.setText("1")
             self.input_cost.setText("0.00")
@@ -1290,7 +1295,7 @@ class ScenarioEditorPage(QWidget):
                 product_typeid=bp_row['product_typeid'],
                 scenario_id=self.current_scenario_id,
                 price_mode="default",
-                job_cost_per_job=cost,   # live override for the ROOT job cost
+                run_price=cost,   # live override for the ROOT job cost
                 user_bpc_id=None if self._invention else self._bpc_data.get('id'),
                 bpc_max_runs=runs_per_copy,
                 is_invention_scenario=bool(self._invention),
@@ -1347,7 +1352,7 @@ class ScenarioEditorPage(QWidget):
                     </td>
                 </tr>
                 <tr>
-                    <td><b>Jobs:</b></td>
+                    <td><b>Launches:</b></td>
                     <td>{jobs_root} x {runs_per_copy} runs</td>
                     <td align='right' style='color: {buy_red};'><b>Materials (buy price):</b></td>
                     <td align='right' style='color: {buy_red};'>{report.cost_materials:,.0f} ISK</td>
@@ -1371,8 +1376,8 @@ class ScenarioEditorPage(QWidget):
                 <tr>
                     <td></td>
                     <td></td>
-                    <td align='right' style='color: {jobs_orange};'><b>Job costs:</b></td>
-                    <td align='right' style='color: {jobs_orange};'>{report.cost_jobs:,.0f} ISK</td>
+                    <td align='right' style='color: {jobs_orange};'><b>Run costs:</b></td>
+                    <td align='right' style='color: {jobs_orange};'>{report.cost_runs:,.0f} ISK</td>
                 </tr>
                 <tr>
                     <td></td>
@@ -1430,7 +1435,7 @@ class ScenarioEditorPage(QWidget):
 
             # Run count and job cost from the plan / item properties
             self.input_run_count.setText(str(scenario.get('run_count', 1)))
-            self.input_cost.setText(f"{scenario['job_cost_per_run']:.2f}")
+            self.input_cost.setText(f"{scenario['run_price']:.2f}")
 
             self._detect_invention()
             self._load_bpcs_for_product()
@@ -1447,11 +1452,11 @@ class ScenarioEditorPage(QWidget):
                                 self.combo_decryptor.setCurrentIndex(i)
                                 break
                     # 2) Invention job cost + T2 job cost
-                    self.input_inv_job_cost.setText(
-                        f"{inv.get('t1_invention_job_cost_per_run', 0.0):.2f}"
+                    self.input_inv_run_price.setText(
+                        f"{inv.get('t1_invention_run_price', 0.0):.2f}"
                     )
                     self.input_cost.setText(
-                        f"{inv.get('t2_manufacturing_job_cost_per_run', 0.0):.2f}"
+                        f"{inv.get('t2_manufacturing_run_price', 0.0):.2f}"
                     )
                     # 3) T1 BPC (match by runs-per-copy, else first available)
                     self._select_t1_bpc(inv.get('t1_bpc_runs'))

@@ -16,8 +16,8 @@ Volume and cost model:
 - BPC copy params (me, te, max_runs, base_cost) belong to the 'blueprint'
   entry and are entered once in NewBPCDialog; create_scenario NEVER
   overwrites an existing copy;
-- job cost is the price of ONE FULL JOB, stored in production_job_costs
-  as an item property (set_job_cost);
+- job cost is the price of ONE FULL JOB, stored in run_costs
+  as an item property (set_run_price);
 - plan status tracking was removed; compat layer always returns "planned".
 """
 import sqlite3
@@ -28,8 +28,8 @@ from src.db.db_manager import (
     get_blueprint_entry,
     get_item_name,
     upsert_blueprint,
-    set_job_cost,
-    get_job_cost,
+    set_run_price,
+    get_run_price,
     create_production_plan,
     get_production_plan,
     get_active_plan,
@@ -82,18 +82,17 @@ def get_plan_full(plan_id: int) -> Optional[Dict[str, Any]]:
 def create_scenario(
         bp_typeid: int, label: str, run_count: int,
         user_bpc_id: Optional[int] = None,
-        job_cost_per_job: float = 0.0,
+        run_price: float = 0.0,
 ) -> int:
     """
     Creates a production plan (compat with legacy create_scenario).
     Returns the plan id.
 
-    Volume model:
-      - run_count is the PRIMARY input: how many times the BPC is run
-        fully (all its runs per job); total volume is derived by consumers
-        (run_count * runs_per_copy * product_quantity);
-      - job cost is the price of ONE FULL JOB, stored in
-        production_job_costs as an item property;
+    Volume model (run-centric):
+      - run_count = number of RUNS (the atom of output and money); money is
+        linear in run_count;
+      - run_price = work cost of ONE run (stored in run_costs as an item
+        property);
       - BPC copy params (me/te/max_runs/base_cost) belong to the blueprint
         entry and are never overwritten here (a copy is created only when
         missing).
@@ -113,7 +112,7 @@ def create_scenario(
         )
 
     # Job cost: property of the item's job (one full job = one BPC launch).
-    set_job_cost(product_typeid, job_cost_per_job)
+    set_run_price(product_typeid, run_price)
 
     try:
         return create_production_plan(
@@ -157,8 +156,8 @@ def get_scenario_by_id(scenario_id: int) -> Optional[Dict[str, Any]]:
         'total_product_qty': _derive_volume(plan),  # derived, not stored
         'bpc_max_runs': runs_per_copy,
         'user_bpc_id': plan['blueprint_bp_typeid'],
-        # job cost now lives in production_job_costs (item property)
-        'job_cost_per_run': get_job_cost(plan['product_typeid']),
+        # run price now lives in run_costs (item property)
+        'run_price': get_run_price(plan['product_typeid']),
         'is_invention_scenario': invention is not None,
         'is_active': plan['is_active'],
         'status': 'planned',  # statuses removed from the schema

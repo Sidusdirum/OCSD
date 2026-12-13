@@ -15,8 +15,8 @@ Cost model:
 - BPC copy params (me, te, max_runs, base_cost) belong to the blueprint
   entry;
 - job cost is NOT part of the blueprint copy: it is a property of the
-  job producing an item (production_job_costs table, db_manager
-  get_job_cost/set_job_cost).
+  job producing an item (run_costs table, db_manager
+  get_run_price/set_run_price).
 
 All business rules (validation, reference checks) live in db_manager;
 this module adds convenient composition for the UI layer.
@@ -89,7 +89,7 @@ def create_user_blueprint(
     """Creates (or updates) a user blueprint entry. Raises ValueError on bad input.
 
     Note: job cost is not a parameter here - it is an item job property
-    (see production_job_costs / db_manager.set_job_cost).
+    (see run_costs / db_manager.set_run_price).
     """
     upsert_blueprint(
         bp_typeid=bp_typeid,

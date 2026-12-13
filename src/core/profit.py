@@ -3,14 +3,14 @@ profit.py — Step 5c: production plan economics (per-node model).
 
 Key changes (job-cost rework):
 - job cost is NO LONGER a property of the blueprint copy or the plan. It is
-  a property of the JOB that produces an item: production_job_costs table,
+  a property of the JOB that produces an item: run_costs table,
   keyed by (product_typeid, location_key='default'). Resolved via
-  db_manager.get_job_cost();
-- the explicit job_cost_per_run argument remains as a live-calc override for
+  db_manager.get_run_price();
+- the explicit run_price argument remains as a live-calc override for
   the ROOT operation only (GUI editor edits it before Save); component job
   costs always come from the DB;
-- cost_jobs = root(job_cost × actual_runs) + Σ produced nodes
-  (get_job_cost(node product) × node.actual_runs);
+- cost_runs = root(run_price × actual_runs) + Σ produced nodes
+  (get_run_price(node product) × node.actual_runs);
 - carried over from earlier steps: per-node jobs (product_quantity aware),
   bpc_shortage, invention error handling, reaction nodes are not purchased
   (their raw materials are), taxes from app_settings.
@@ -50,7 +50,7 @@ from src.db.db_manager import (
     get_blueprint_row,
     get_plan_invention,
     get_app_settings,
-    get_job_cost,
+    get_run_price,
 )
 from src.db.market import get_prices_bulk, DEFAULT_REGION_ID
 from src.core.invention import VirtualT2BPC, calculate_invention_cost, PlanVolume
@@ -79,7 +79,7 @@ class PurchasedItem:
 class ProfitReport:
     cost_materials: float = 0.0
     cost_bpc: float = 0.0
-    cost_jobs: float = 0.0
+    cost_runs: float = 0.0
     cost_total: float = 0.0
     # tax breakdown (ISK, derived from app_settings rates)
     broker_fee_purchase_isk: float = 0.0   # broker fee on market purchases
@@ -111,6 +111,12 @@ class ProfitReport:
     invention_error: Optional[str] = None   # e.g. zero chance / calc failure
     bpc_shortage: int = 0                   # root runs beyond BPC capacity
     invention_attempts: int = 0             # invention attempts spent
+    # Step 9: cost breakdown of ONE invention attempt (ISK)
+    invention_attempt_cost: float = 0.0
+    invention_run_cost: float = 0.0
+    invention_datacore_cost: float = 0.0
+    invention_decryptor_cost: float = 0.0
+    invention_market_broker_cost: float = 0.0
 
 
 # ==========================================
@@ -189,11 +195,11 @@ def _derive_root_product_quantity(
     return 1
 
 
-def _calc_node_job_costs(tree: List[Dict[str, Any]]) -> float:
+def _calc_node_run_costs(tree: List[Dict[str, Any]]) -> float:
     """
     Sum of job costs over produced nodes with own blueprint.
-    Job cost = production_job_costs for the node's PRODUCT (not the blueprint
-    copy): get_job_cost(node typeid) × node.actual_runs.
+    Job cost = run_costs for the node's PRODUCT (not the blueprint
+    copy): get_run_price(node typeid) × node.actual_runs.
     Legacy trees without usable data contribute 0.
     """
     total = 0.0
@@ -203,16 +209,38 @@ def _calc_node_job_costs(tree: List[Dict[str, Any]]) -> float:
         for n in nodes:
             if n.get("produce") and n.get("has_own_bp"):
                 product_tid = n.get("typeid")  # the item this node produces
-                jobs = n.get("jobs_needed") or 0
-                if product_tid is not None and jobs:
-                    unit = get_job_cost(product_tid)
-                    cost = unit * jobs
+                runs = n.get("actual_runs") or 0
+                if product_tid is not None and runs:
+                    unit = get_run_price(product_tid)
+                    cost = unit * runs
                     if cost > 0:
                         log.debug(
-                            "node job: product=%s (%s) job_cost=%s jobs=%s -> %.2f",
-                            product_tid, n.get("name"), unit, jobs, cost,
+                            "node run: product=%s (%s) run_price=%s runs=%s -> %.2f",
+                            product_tid, n.get("name"), unit, runs, cost,
                         )
                     total += cost
+            walk(n.get("children", []))
+
+    walk(tree)
+    return total
+
+
+def _calc_node_bpc_costs(tree: List[Dict[str, Any]]) -> float:
+    """
+    Step 10: sum of component BPC base_cost over produced nodes with own
+    blueprint. base_cost is a copy-acquisition property (tax-free), charged
+    per launch: base_cost * jobs_node. Nodes without the field give 0.
+    """
+    total = 0.0
+
+    def walk(nodes: List[Dict[str, Any]]) -> None:
+        nonlocal total
+        for n in nodes:
+            if n.get("produce") and n.get("has_own_bp"):
+                base_cost = n.get("base_cost", 0.0) or 0.0
+                jobs = n.get("jobs_needed") or 0
+                if base_cost > 0 and jobs:
+                    total += base_cost * jobs
             walk(n.get("children", []))
 
     walk(tree)
@@ -231,7 +259,7 @@ def calculate_profit(
         region_id: int = DEFAULT_REGION_ID,
         price_mode: str = "default",
         # --- Live-calc parameters (override the plan) ---
-        job_cost_per_job: Optional[float] = None,  # override for ROOT job cost
+        run_price: Optional[float] = None,  # override for ROOT run price
         user_bpc_id: Optional[int] = None,
         bpc_max_runs: Optional[int] = None,
         is_invention_scenario: Optional[bool] = None,
@@ -244,8 +272,8 @@ def calculate_profit(
     Calculates plan economics (former scenario economics).
     - scenario_id (plan id): BPC params and invention flag come from the DB,
       overridable by explicit arguments; explicit args > plan.
-    - job_cost_per_job overrides ONLY the root operation cost (live editing
-      in the GUI before Save); component costs come from production_job_costs.
+    - run_price overrides ONLY the root operation cost (live editing
+      in the GUI before Save); component costs come from run_costs.
     - invention_params: live invention block (editor, before Save).
     - invention_total_attempts: attempts computed by the caller (editor
       model: run_count of T1 BPC jobs × T1 max_runs); cost_bpc covers ALL
@@ -300,20 +328,20 @@ def calculate_profit(
     if plan_volume is not None:
         eff_is_invention = plan_volume.is_invention
 
-    # 3.5 Root job cost: explicit override (live calc) > DB (property of job)
-    if job_cost_per_job is not None:
-        eff_root_job_cost = float(job_cost_per_job)
+    # 3.5 Root run price: explicit override (live calc) > DB (property of job)
+    if run_price is not None:
+        eff_root_run_price = float(run_price)
         log.debug(
-            "report #%s root job cost OVERRIDDEN: %.2f",
-            report_id, eff_root_job_cost,
+            "report #%s root run price OVERRIDDEN: %.2f",
+            report_id, eff_root_run_price,
         )
     else:
-        eff_root_job_cost = get_job_cost(product_typeid)
+        eff_root_run_price = get_run_price(product_typeid)
 
     log.debug(
-        "report #%s params: bpc=%s runs=%s root_job_cost=%s "
+        "report #%s params: bpc=%s runs=%s root_run_price=%s "
         "taxes=%.2f%%/%.2f%% invention=%s plan=%s",
-        report_id, eff_bpc_id, eff_bpc_runs, eff_root_job_cost,
+        report_id, eff_bpc_id, eff_bpc_runs, eff_root_run_price,
         sales_tax * 100, broker_fee * 100, eff_is_invention,
         f"#{scenario_id} '{plan['label']}'" if plan else None,
         )
@@ -324,7 +352,8 @@ def calculate_profit(
     root_pq = _derive_root_product_quantity(plan, root_product_quantity)
 
     if plan is not None and plan.get('run_count'):
-        jobs_root = int(plan['run_count'])
+        rpj = plan.get('runs_per_job') or eff_bpc_runs or 1
+        jobs_root = math.ceil(int(plan['run_count']) / max(1, int(rpj)))
     elif eff_bpc_runs > 0:
         jobs_root = math.ceil(total_product_qty / (eff_bpc_runs * root_pq))
     else:
@@ -333,20 +362,29 @@ def calculate_profit(
     if plan_volume is not None:
         jobs_root = plan_volume.jobs_root
 
-    actual_runs_root = jobs_root * eff_bpc_runs
-    cost_jobs_root = eff_root_job_cost * jobs_root
+    actual_runs_root = jobs_root * eff_bpc_runs   # launch CAPACITY — for bpc_shortage only
+    # Money is LINEAR in runs (run model): cost = run_count * run_price, NOT
+    # jobs*max_runs (capacity). Capacity over-charges when run_count isn't a
+    # multiple of max_runs. run_count = the runs the plan asks for.
+    if plan_volume is not None:
+        money_runs = plan_volume.run_count
+    elif plan is not None and plan.get('run_count'):
+        money_runs = int(plan['run_count'])
+    else:
+        money_runs = total_product_qty // max(1, root_pq)
+    cost_root = eff_root_run_price * money_runs
 
 
     log.debug(
         "report #%s root jobs: pq=%s jobs=%s actual_runs=%s "
-        "job_cost=%s -> cost_root=%.2f",
+        "run_price=%s -> cost_root=%.2f",
         report_id, root_pq, jobs_root, actual_runs_root,
-        eff_root_job_cost, cost_jobs_root,
+        eff_root_run_price, cost_root,
     )
 
-    # 5. Per-node job costs (produced nodes with own blueprint)
-    cost_jobs_nodes = _calc_node_job_costs(tree)
-    cost_jobs = cost_jobs_root + cost_jobs_nodes
+    # 5. Per-node run costs (produced nodes with own blueprint)
+    cost_nodes = _calc_node_run_costs(tree)
+    cost_runs = cost_root + cost_nodes
 
     # 6. BPC shortage: root runs beyond BPC capacity (quantity * max_runs)
     bpc_shortage = 0
@@ -377,7 +415,7 @@ def calculate_profit(
             virtual_bpc = calculate_invention_cost(
                 t1_bp_typeid=invention_params['t1_bp_typeid'],
                 decryptor_typeid=invention_params['decryptor_typeid'],
-                t1_job_cost_per_attempt=invention_params['t1_invention_job_cost_per_run'],
+                invention_run_price=invention_params['t1_invention_run_price'],
                 region_id=region_id,
             )
         except ValueError as exc:
@@ -414,6 +452,9 @@ def calculate_profit(
                     "report #%s BPC cost: base_cost=%s jobs=%s -> %.2f",
                     report_id, base_cost, jobs_root, cost_bpc,
                 )
+
+    # Step 10: component BPC base_cost (additive, tax-free copy acquisition)
+    cost_bpc += _calc_node_bpc_costs(tree)
 
     # 8. Purchases (materials)
     purchased = _collect_purchased_items(tree)
@@ -494,7 +535,7 @@ def calculate_profit(
     # 11. Total (broker fee applies to market purchases: materials)
     broker_fee_purchase_isk = cost_materials * broker_fee
     total_cost = (
-        cost_materials + broker_fee_purchase_isk + cost_bpc + cost_jobs
+        cost_materials + broker_fee_purchase_isk + cost_bpc + cost_runs
     )
     profit = revenue_net_default - total_cost
     margin = (profit / revenue_net_default * 100) if revenue_net_default > 0 else 0.0
@@ -505,7 +546,7 @@ def calculate_profit(
         "sales_tax=%.2f | total=%.2f | profit=%.2f (%.2f%%) | "
         "complete=%s invention=%s chance=%s attempts=%s shortage=%s",
         report_id, revenue_net_default, cost_materials,
-        broker_fee_purchase_isk, cost_bpc, cost_jobs,
+        broker_fee_purchase_isk, cost_bpc, cost_runs,
         broker_fee_sales_isk, sales_tax_isk,
         total_cost, profit, margin, len(missing) == 0,
         eff_is_invention,
@@ -516,7 +557,7 @@ def calculate_profit(
     return ProfitReport(
         cost_materials=cost_materials,
         cost_bpc=cost_bpc,
-        cost_jobs=cost_jobs,
+        cost_runs=cost_runs,
         cost_total=total_cost,
         broker_fee_purchase_isk=broker_fee_purchase_isk,
         broker_fee_sales_isk=broker_fee_sales_isk,
@@ -542,4 +583,9 @@ def calculate_profit(
         invention_error=invention_error,
         bpc_shortage=bpc_shortage,
         invention_attempts=invention_attempts,
+        invention_attempt_cost=virtual_bpc.attempt_cost if virtual_bpc else 0.0,
+        invention_run_cost=virtual_bpc.invention_run_cost if virtual_bpc else 0.0,
+        invention_datacore_cost=virtual_bpc.datacore_cost if virtual_bpc else 0.0,
+        invention_decryptor_cost=virtual_bpc.decryptor_cost if virtual_bpc else 0.0,
+        invention_market_broker_cost=virtual_bpc.market_broker_cost if virtual_bpc else 0.0,
     )

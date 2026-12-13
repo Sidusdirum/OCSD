@@ -73,8 +73,8 @@ def test_delete_blueprint_blocked_by_invention(db):
     )
     dbm.save_plan_invention(plan_id, {
         "t1_bp_typeid": 500, "t1_bpc_runs": 1,
-        "t1_invention_job_cost_per_run": 0.0,
-        "t2_manufacturing_job_cost_per_run": 0.0,
+        "t1_invention_run_price": 0.0,
+        "t2_manufacturing_run_price": 0.0,
         "datacore_a_typeid": 1001, "datacore_a_qty": 10,
         "datacore_b_typeid": 1002, "datacore_b_qty": 5,
         "decryptor_typeid": None,

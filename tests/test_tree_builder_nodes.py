@@ -78,8 +78,8 @@ def test_per_node_me_from_own_bpc(db):
     # jobs_comp = ceil(200 / (10*10)) = 2, actual_runs = 20
     assert comp["jobs_needed"] == 2
     assert comp["actual_runs"] == 20
-    # job cost is no longer a node property (it lives in production_job_costs)
-    assert "job_cost_per_run" not in comp
+    # job cost is no longer a node property (it lives in run_costs)
+    assert "run_price" not in comp
 
     # raw under comp: per_job = ceil(5 * (1-20/100) * 10) = 40 (comp ME!)
     # qty = 40 * jobs_comp(2) = 80

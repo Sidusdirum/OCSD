@@ -19,14 +19,15 @@ per-plan margins (summing margins is meaningless).
 Reaction pooling (roadmap step 5): per-plan trees expand every reaction
 node separately, each with its own ceil-rounding waste. After all plans
 are merged, reactions are POOLED: one batch per reaction product is built
-for the whole pool (jobs = ceil(total_demand / product_quantity)), its
+for the whole pool (runs = ceil(total_demand / product_quantity)), its
 raw materials are netted and REPLACE the per-plan reaction raw-material
 purchases in the pool view. Pool cost/profit are adjusted by the resulting
 material-cost delta (pooling saves raw materials -> pool profit rises
 above the per-plan sum). Per-plan reports stay untouched: they remain the
-standalone per-plan view. Reaction job fees (production_job_costs, keyed
-by the produced item) are charged on the POOL batch granularity; the
-default fee is 0, so behavior is unchanged until fees are configured.
+standalone per-plan view. The reaction RUN COST (run_costs, keyed by the
+produced item, per RUN) is charged on the POOL batch granularity; it is an
+installation/launch cost, NOT a tax. The default is 0, so behavior is
+unchanged until run costs are configured.
 """
 import logging
 import math
@@ -39,7 +40,7 @@ from src.db.db_manager import (
     get_blueprint_row,
     get_plan_strategy,
     get_plan_invention,
-    get_job_cost,
+    get_run_price,
     get_item_name,
     get_reaction_products_for_materials,
     resolve_structure_me_bonus,
@@ -82,7 +83,7 @@ class PoolReaction:
     typeid: int
     name: str = ""
     demand_qty: int = 0        # summed demand of all plans for this product
-    jobs: int = 0              # pool batch jobs = ceil(demand / product_quantity)
+    runs: int = 0              # pool batch runs = ceil(demand / product_quantity)
     # {raw_typeid: netted qty} — raw materials this batch must buy
     raw_materials: Dict[int, int] = field(default_factory=dict)
 
@@ -126,7 +127,7 @@ def _plan_context(plan: Dict[str, Any], region_id: int) -> Dict[str, Any]:
             virtual = calculate_invention_cost(
                 t1_bp_typeid=inv['t1_bp_typeid'],
                 decryptor_typeid=inv.get('decryptor_typeid'),
-                t1_job_cost_per_attempt=inv.get('t1_invention_job_cost_per_run', 0.0),
+                invention_run_price=inv.get('t1_invention_run_price', 0.0),
                 region_id=region_id,
             )
         except ValueError as exc:
@@ -137,8 +138,7 @@ def _plan_context(plan: Dict[str, Any], region_id: int) -> Dict[str, Any]:
                 "volume": None, "invention": inv, "virtual": None,
             }
         volume = derive_plan_volume(
-            run_count=run_count, product_quantity=pq,
-            t1_bpc_runs=int(inv.get('t1_bpc_runs', 1) or 1), virtual=virtual,
+            run_count=run_count, product_quantity=pq, virtual=virtual,
         )
     else:
         volume = derive_plan_volume(
@@ -173,22 +173,26 @@ def _build_plan_tree(plan: Dict[str, Any], ctx: Dict[str, Any], region_id: int):
 
 def _root_jobs(plan: Dict[str, Any], ctx: Dict[str, Any]) -> tuple:
     """
-    Root job runs and cost for the plan's activity.
-    Runs come from the plan's jobs_root (full BPC launches; for invention
-    that is the number of invented T2 BPCs). Job cost is a property of the
-    produced item (production_job_costs).
+    Root runs and cost for the plan's activity.
+    Run-centric: T1 runs = the plan's run_count; T2 manufacturing runs =
+    invented T2 BPCs * virtual runs per BPC. Run price is a property of the
+    produced item (run_costs).
     Returns (activity, runs, cost).
     """
     vol = ctx['volume']
-    job_cost = get_job_cost(plan['product_typeid'])
-    runs = vol.jobs_root * vol.runs_per_copy
-    return plan['activity'], runs, job_cost * vol.jobs_root
+    run_price = get_run_price(plan['product_typeid'])
+    if vol.is_invention:
+        runs = vol.t2_bpcs * vol.runs_per_copy
+    else:
+        runs = vol.run_count
+    # Run-model money: cost = runs * run_price (linear per run, not per job).
+    return plan['activity'], runs, run_price * runs
 
 
 def _node_jobs(tree: List[Dict[str, Any]]) -> Dict[str, tuple]:
     """
     Job runs/cost per activity for produced nodes with own blueprint.
-    Node job cost = production_job_costs for the node's PRODUCT.
+    Node run cost = run_costs for the node's PRODUCT.
     Returns {activity: (runs, cost)}.
     """
     result: Dict[str, tuple] = {}
@@ -199,7 +203,7 @@ def _node_jobs(tree: List[Dict[str, Any]]) -> Dict[str, tuple]:
                 activity = n.get("activity") or "manufacturing"
                 runs = n.get("actual_runs") or 0
                 product_tid = n.get("typeid")
-                cost = get_job_cost(product_tid) * runs if product_tid else 0.0
+                cost = get_run_price(product_tid) * runs if product_tid else 0.0
                 prev_runs, prev_cost = result.get(activity, (0, 0.0))
                 result[activity] = (prev_runs + runs, prev_cost + cost)
             walk(n.get("children", []))
@@ -311,15 +315,16 @@ def _apply_reaction_pooling(
 
     Instead of the sum of per-plan reaction expansions (each with its own
     ceil-rounding waste), ONE batch per reaction product is built:
-        jobs = ceil(total_demand / product_quantity)
+        runs = ceil(total_demand / product_quantity)
     and its raw materials are netted before purchases:
       - per-plan reaction raw-material qty is removed from purchases;
       - netted batch raw qty is added (same physical formula as
-        tree_builder: per_job = ceil(per_unit * demand / jobs),
-        qty = per_job * jobs);
+        tree_builder: per_run = ceil(per_unit * demand / runs),
+        qty = per_run * runs);
       - pool cost_total/profit are adjusted by the material-cost delta;
-      - reaction job fee (production_job_costs, keyed by product) is
-        charged on the pool batch (0 by default = unchanged behavior).
+      - reaction RUN COST (run_costs, keyed by product, per RUN) is
+        charged on the pool batch. It is an installation/launch cost,
+        NOT a tax (0 by default = unchanged behavior).
 
     Per-plan reports are intentionally NOT touched.
     """
@@ -348,7 +353,7 @@ def _apply_reaction_pooling(
 
     # --- 2. build one pool batch per reaction product
     pool_raw_cost = 0.0
-    fee_total = 0.0
+    run_cost_total = 0.0
     for tid, need in sorted(demand.items()):
         recipe = _reaction_recipe(tid)
         if recipe is None:
@@ -356,42 +361,47 @@ def _apply_reaction_pooling(
                 "reaction pooling: no recipe produces %s - skipped", tid)
             continue
         _r_bp, r_pq, raws = recipe
-        jobs = max(1, math.ceil(need / r_pq))
+        # r_pq = items per one reaction RUN, so this count is RUNS (the
+        # pre-run-model name was "jobs" — it conflated runs and launches).
+        runs = max(1, math.ceil(need / r_pq))
 
         batch_raw: Dict[int, int] = {}
         for raw_id, raw_base in raws.items():
             per_unit = raw_base / r_pq
             exact = per_unit * need
-            per_job = math.ceil(exact / jobs)
-            qty = per_job * jobs
+            per_run = math.ceil(exact / runs)
+            qty = per_run * runs
             batch_raw[raw_id] = qty
             pool_raw_cost += qty * unit_of(raw_id)
             _add_purchase(pool, raw_id, qty, unit_of(raw_id))
 
-        fee_cost = get_job_cost(tid) * jobs
-        fee_total += fee_cost
-        _merge_jobs(pool, "reaction", jobs, fee_cost)
+        # Reaction RUN COST (installation/launch cost, NOT a tax):
+        # run_costs keeps the per-RUN rate under activity='reaction'
+        # (get_run_price defaults to 'manufacturing'!).
+        run_cost = get_run_price(tid, activity="reaction") * runs
+        run_cost_total += run_cost
+        _merge_jobs(pool, "reaction", runs, run_cost)
 
         pool.reactions[tid] = PoolReaction(
             typeid=tid,
             name=get_item_name(tid),
             demand_qty=need,
-            jobs=jobs,
+            runs=runs,
             raw_materials=batch_raw,
         )
         log.info(
-            "reaction pooled: product=%s demand=%s pq=%s -> jobs=%s raw=%s",
-            tid, need, r_pq, jobs, batch_raw,
+            "reaction pooled: product=%s demand=%s pq=%s -> runs=%s raw=%s",
+            tid, need, r_pq, runs, batch_raw,
         )
 
-    # --- 3. pool totals: raw-material delta + reaction job fees
-    delta = (pool_raw_cost + fee_total) - per_plan_raw_cost
+    # --- 3. pool totals: raw-material delta + reaction run costs
+    delta = (pool_raw_cost + run_cost_total) - per_plan_raw_cost
     pool.cost_total += delta
     pool.profit -= delta
     log.info(
-        "reaction pooling done: per-plan raw+fee=%.2f -> pooled=%.2f "
+        "reaction pooling done: per-plan raw+run_cost=%.2f -> pooled=%.2f "
         "(delta %+.2f)", per_plan_raw_cost,
-        pool_raw_cost + fee_total, delta,
+        pool_raw_cost + run_cost_total, delta,
     )
 
 

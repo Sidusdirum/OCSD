@@ -129,8 +129,8 @@ def test_plan_lifecycle_and_cascade(db):
 
     dbm.save_plan_invention(plan_id, {
         "t1_bp_typeid": 10, "t1_bpc_runs": 10,
-        "t1_invention_job_cost_per_run": 5.0,
-        "t2_manufacturing_job_cost_per_run": 3.0,
+        "t1_invention_run_price": 5.0,
+        "t2_manufacturing_run_price": 3.0,
         "datacore_a_typeid": 1001, "datacore_a_qty": 100,
         "datacore_b_typeid": 1002, "datacore_b_qty": 50,
         "decryptor_typeid": 34201,
@@ -172,7 +172,7 @@ def test_plan_validation(db):
 def test_legacy_user_bpc_crud(db):
     """create_user_bpc / list_user_bpcs_for_bp_with_source / get_user_bpc_by_label.
     NOTE: job cost is NOT part of the BPC copy anymore - it is an item job
-    property stored in production_job_costs (tested separately)."""
+    property stored in run_costs (tested separately)."""
     # создание: возвращает id = bp_typeid
     new_id = dbm.create_user_bpc(
         bp_typeid=777, label=" whatever ", me=7, te=1, max_runs=25,

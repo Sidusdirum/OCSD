@@ -68,16 +68,16 @@ def test_pool_sums_two_plans(db):
     _seed_price(db, 888, min_sell=1000.0)
     _seed_price(db, 111, max_buy=5.0)
 
-    # план 1: run_count=1 -> 1 job, 20 runs, pq=20 -> 400 items
+    # план 1: run_count=20 runs, runs_per_job=20 -> 1 job, pq=20 -> 400 items
     p1 = dbm.create_production_plan(
-        "План 1", 888, 1, 777, "bpc", "manufacturing")
+        "План 1", 888, 20, 777, "bpc", "manufacturing")
     dbm.upsert_blueprint(777, "bpc", max_runs=20)
-    dbm.set_job_cost(888, 100.0)   # price of ONE FULL JOB
+    dbm.set_run_price(888, 5.0)     # per-run price (5*20 = 100 per full job)
     _activate(db, p1)
 
-    # план 2: run_count=2 -> 2 jobs, 40 runs, 800 items
+    # план 2: run_count=40 runs, runs_per_job=20 -> 2 jobs, 800 items
     p2 = dbm.create_production_plan(
-        "План 2", 888, 2, 777, "bpc", "manufacturing")
+        "План 2", 888, 40, 777, "bpc", "manufacturing")
     _activate(db, p2)
 
     pool = aggregate_active_plans()
@@ -86,18 +86,18 @@ def test_pool_sums_two_plans(db):
 
     # --- reference values (same formulas as the code) ---
     net_factor = 1 - (2.5 + 3.0) / 100          # taxes from app_settings
-    plan1_items = 1 * 20 * 20                    # run_count*rps*pq
-    plan2_items = 2 * 20 * 20
+    plan1_items = 20 * 20                       # run_count*pq
+    plan2_items = 40 * 20
     revenue_net = (plan1_items + plan2_items) * 1000.0 * net_factor
 
     # materials: per_job = ceil(10 * 20) = 200 per job
     materials = 5.0 * (200 * 1 + 200 * 2)
-    # jobs: job cost per FULL job = 100; plan1: 1 job, plan2: 2 jobs
-    job_costs = 100.0 * (1 + 2)
+    # runs: run_price * runs (plan1: 20 runs, plan2: 40 runs)
+    run_costs = 5.0 * (20 + 40)
     # broker fee on market purchases (materials): 3000 * 3% = 90
     buy_broker = materials * 0.03
 
-    expected_profit = revenue_net - materials - buy_broker - job_costs
+    expected_profit = revenue_net - materials - buy_broker - run_costs
 
 
     # hard checks of key numbers
@@ -105,7 +105,7 @@ def test_pool_sums_two_plans(db):
     assert plan2_items == 800
     assert revenue_net == pytest.approx((400 + 800) * 1000.0 * 0.945)
     assert materials == pytest.approx(3000.0)   # было 1500 - ошибка счёта
-    assert job_costs == pytest.approx(300.0)
+    assert run_costs == pytest.approx(300.0)
 
     assert pool.revenue_net == pytest.approx(revenue_net)
 
@@ -113,16 +113,16 @@ def test_pool_sums_two_plans(db):
     for pid, r in pool.reports.items():
         print(f"plan {pid}: gross={r.revenue_gross_default} "
               f"net={r.revenue_net_default} materials={r.cost_materials} "
-              f"bpc={r.cost_bpc} jobs={r.cost_jobs} "
+              f"bpc={r.cost_bpc} jobs={r.cost_runs} "
               f"total={r.cost_total} profit={r.profit}")
     print(f"POOL: revenue_net={pool.revenue_net} cost_total={pool.cost_total} "
           f"profit={pool.profit}")
 
     assert pool.profit == pytest.approx(expected_profit)
 
-    assert pool.cost_total == pytest.approx(materials + buy_broker + job_costs)
+    assert pool.cost_total == pytest.approx(materials + buy_broker + run_costs)
 
-    # jobs aggregated by activity: runs = actual runs, cost = full-job costs
+    # jobs aggregated by activity: runs = planned runs, cost = run_price * runs
     assert pool.jobs["manufacturing"].runs == 60       # 20 + 40
     assert pool.jobs["manufacturing"].cost == pytest.approx(300.0)
 
@@ -169,11 +169,11 @@ def test_pool_invention_aggregated(db):
     _seed_price(db, 888, min_sell=5000.0)
 
     p1 = dbm.create_production_plan(
-        "Инвент", 888, 1, 600, "bpc", "manufacturing")
+        "Инвент", 888, 10, 600, "bpc", "manufacturing")
     dbm.save_plan_invention(p1, {
         "t1_bp_typeid": 500, "t1_bpc_runs": 10,
-        "t1_invention_job_cost_per_run": 0.0,
-        "t2_manufacturing_job_cost_per_run": 0.0,
+        "t1_invention_run_price": 0.0,
+        "t2_manufacturing_run_price": 0.0,
         "datacore_a_typeid": 1001, "datacore_a_qty": 10,
         "datacore_b_typeid": 1002, "datacore_b_qty": 5,
         "decryptor_typeid": None,
@@ -184,8 +184,8 @@ def test_pool_invention_aggregated(db):
     pool = aggregate_active_plans()
     inv = pool.inventions.get(600)
     assert inv is not None
-    # New volume model (derive_plan_volume):
-    #   attempts = run_count(1) * t1_bpc_runs(10) = 10
+    # Run-centric volume model (derive_plan_volume):
+    #   attempts = run_count(10) = 10  (invention run = 1 attempt)
     #   t2_bpcs  = int(10 * 0.34) = 3  -> total_items = 3 * 10 * 20 = 600
     assert inv.attempts == 10
     # chance = 0.34; market inputs carry the broker fee:
@@ -227,11 +227,11 @@ def test_pool_invention_full_volume_and_inputs(db):
     _seed_price(db, 888, min_sell=1000.0)
 
     pid = dbm.create_production_plan(
-        "T2 план", 888, 3, 600, "bpc", "manufacturing")
+        "T2 план", 888, 30, 600, "bpc", "manufacturing")
     dbm.save_plan_invention(pid, {
         "t1_bp_typeid": 500, "t1_bpc_runs": 10,
-        "t1_invention_job_cost_per_run": 0.0,
-        "t2_manufacturing_job_cost_per_run": 0.0,
+        "t1_invention_run_price": 0.0,
+        "t2_manufacturing_run_price": 0.0,
         "datacore_a_typeid": 1001, "datacore_a_qty": 10,
         "datacore_b_typeid": 1002, "datacore_b_qty": 5,
         "decryptor_typeid": None,
@@ -242,7 +242,7 @@ def test_pool_invention_full_volume_and_inputs(db):
     pool = aggregate_active_plans()
     assert pool.plans_count == 1
 
-    # attempts = 3*10 = 30, chance 0.5 -> 15 T2 BPCs, virtual runs 10, pq 20
+    # attempts = run_count(30) = 30, chance 0.5 -> 15 T2 BPCs, virtual runs 10, pq 20
     # total items = 15*10*20 = 3000; material 700: base 2, parent me=2,
     # per_job = ceil(2*0.98*10) = 20, qty = 20 * 15 = 300
     assert pool.purchases[700].qty == 300

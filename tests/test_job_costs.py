@@ -1,4 +1,4 @@
-"""Tests for production_job_costs (job cost = property of the item's job)."""
+"""Tests for run_costs (run price = property of the item's activity)."""
 import sys
 import sqlite3
 from pathlib import Path
@@ -22,48 +22,48 @@ def db(tmp_path, monkeypatch):
 
 
 def test_default_zero(db):
-    assert dbm.get_job_cost(123) == 0.0
+    assert dbm.get_run_price(123) == 0.0
 
 
 def test_set_and_get(db):
-    dbm.set_job_cost(123, 42.5)
-    assert dbm.get_job_cost(123) == 42.5
+    dbm.set_run_price(123, 42.5)
+    assert dbm.get_run_price(123) == 42.5
 
     # upsert semantics
-    dbm.set_job_cost(123, 50.0)
-    assert dbm.get_job_cost(123) == 50.0
+    dbm.set_run_price(123, 50.0)
+    assert dbm.get_run_price(123) == 50.0
 
 
 def test_locations_isolated(db):
-    dbm.set_job_cost(123, 10.0)                       # default
-    dbm.set_job_cost(123, 99.0, location_key="jita")  # future SCC-ready key
-    assert dbm.get_job_cost(123) == 10.0
-    assert dbm.get_job_cost(123, location_key="jita") == 99.0
+    dbm.set_run_price(123, 10.0)                       # default
+    dbm.set_run_price(123, 99.0, location_key="jita")  # future SCC-ready key
+    assert dbm.get_run_price(123) == 10.0
+    assert dbm.get_run_price(123, location_key="jita") == 99.0
 
 
 def test_negative_rejected(db):
     with pytest.raises(ValueError):
-        dbm.set_job_cost(123, -1.0)
+        dbm.set_run_price(123, -1.0)
 
 
-def test_list_job_costs(db):
-    dbm.set_job_cost(1, 5.0)
-    dbm.set_job_cost(2, 6.0)
-    rows = dbm.list_job_costs()
-    assert {r["product_typeid"]: r["job_cost_per_run"] for r in rows} == {1: 5.0, 2: 6.0}
+def test_list_run_prices(db):
+    dbm.set_run_price(1, 5.0)
+    dbm.set_run_price(2, 6.0)
+    rows = dbm.list_run_prices()
+    assert {r["typeid"]: r["run_price"] for r in rows} == {1: 5.0, 2: 6.0}
 
 
 def test_not_shared_between_items(db):
-    dbm.set_job_cost(1, 5.0)
-    assert dbm.get_job_cost(2) == 0.0
+    dbm.set_run_price(1, 5.0)
+    assert dbm.get_run_price(2) == 0.0
 
 
 def test_survives_plan_deletion(db):
     """Job cost outlives plans: deleting a plan must not lose the price."""
-    dbm.set_job_cost(888, 77.0)
+    dbm.set_run_price(888, 77.0)
     plan_id = dbm.create_production_plan(
         label="P", product_typeid=888, run_count=1,
         blueprint_bp_typeid=1, blueprint_kind="bpc", activity="manufacturing",
     )
     dbm.delete_production_plan(plan_id)
-    assert dbm.get_job_cost(888) == 77.0
+    assert dbm.get_run_price(888) == 77.0

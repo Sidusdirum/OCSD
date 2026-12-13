@@ -17,6 +17,7 @@ where base_chance = blueprint_products.probability (SDE) for the T1 BPC
 invention row (live check: 0.34 * (1 + 0.433 skills) * 1.5 Parity = 73.1%).
 """
 import logging
+import math
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Dict, List, Optional
@@ -47,6 +48,12 @@ class VirtualT2BPC:
     expected_cost: float           # expected cost of the whole T2 BPC, ISK
     expected_cost_per_run: float   # expected cost of one T2 BPC run, ISK
     datacores: List[Dict[str, Any]]  # [{'typeid', 'quantity'}, ...] — debug
+    # Step 9: cost breakdown of ONE invention attempt (ISK)
+    attempt_cost: float = 0.0            # total = installation fee + market inputs
+    invention_run_cost: float = 0.0      # installation fee (tax-free)
+    datacore_cost: float = 0.0           # market datacores, pre-broker
+    decryptor_cost: float = 0.0          # market decryptor, pre-broker
+    market_broker_cost: float = 0.0      # broker fee on market inputs
 
 
 # ==========================================
@@ -82,7 +89,7 @@ def compute_virtual_t2_bpc(
         datacores: Optional[List[Dict[str, Any]]] = None,
         datacore_prices: Optional[Dict[int, float]] = None,
         decryptor_price: float = 0.0,
-        t1_job_cost_per_attempt: float = 0.0,
+        invention_run_price: float = 0.0,
         t2_runs_per_bpc: int = 1,
         market_fee_multiplier: float = 1.0,
 ) -> VirtualT2BPC:
@@ -121,14 +128,14 @@ def compute_virtual_t2_bpc(
 
     # 3. Cost of one attempt
     # Market inputs (datacores + decryptor) carry the broker fee
-    # (market_fee_multiplier); the invention job cost is an installation
+    # (market_fee_multiplier); the invention run price is an installation
     # fee (not a market transaction) and stays tax-free.
     datacore_cost = sum(
         float(datacore_prices.get(dc['typeid'], 0.0)) * float(dc['quantity'])
         for dc in datacores
     )
     cost_per_attempt = (
-        t1_job_cost_per_attempt
+        invention_run_price
         + (datacore_cost + decryptor_price) * market_fee_multiplier
     )
 
@@ -144,13 +151,15 @@ def compute_virtual_t2_bpc(
 
     log.debug(
         "invention calc: t1_bp=%s base=%s skill=%s dec_mult=%s -> chance=%.4f | "
-        "attempt_cost=%.2f (dc=%.2f dec=%.2f t1_job=%.2f) -> expected=%.2f | "
+        "attempt_cost=%.2f (dc=%.2f dec=%.2f t1_run=%.2f) -> expected=%.2f | "
         "runs=%s me=%s te=%s",
         t1_bp_typeid, base_chance, skill_bonus, dec_multiplier, chance,
         cost_per_attempt, datacore_cost, decryptor_price,
-        t1_job_cost_per_attempt, expected_cost, runs, me, te,
+        invention_run_price, expected_cost, runs, me, te,
     )
 
+    market_broker_cost = (datacore_cost + decryptor_price) * (
+        market_fee_multiplier - 1.0)
     return VirtualT2BPC(
         t1_bp_typeid=t1_bp_typeid,
         t2_bp_typeid=t2_bp_typeid,
@@ -162,18 +171,27 @@ def compute_virtual_t2_bpc(
         expected_cost=expected_cost,
         expected_cost_per_run=expected_cost / runs,
         datacores=list(datacores),
+        attempt_cost=cost_per_attempt,
+        invention_run_cost=invention_run_price,
+        datacore_cost=datacore_cost,
+        decryptor_cost=decryptor_price,
+        market_broker_cost=market_broker_cost,
     )
 
 @dataclass(slots=True)
 class PlanVolume:
     """Derived production volume of one plan (SINGLE SOURCE OF TRUTH).
 
+    Run-centric model (run = atom of output/money): run_count is the number
+    of RUNS; launches (jobs) are derived: jobs_root = ceil(run_count /
+    runs_per_job). runs_per_job defaults to the copy's max_runs.
+
     T1/normal mode (virtual=None):
-        total_items   = run_count * runs_per_copy * product_quantity
-        jobs_root     = run_count
+        total_items   = run_count * product_quantity
+        jobs_root     = ceil(run_count / runs_per_job)
         attempts      = 0
-    T2/invention mode (virtual set):
-        attempts      = run_count * t1_bpc_runs
+    T2/invention mode (virtual set): an invention run = 1 attempt.
+        attempts      = run_count
         t2_bpcs       = int(attempts * virtual.success_chance)   # floor, conservative
         runs_per_copy = virtual.runs
         me            = virtual.me
@@ -184,6 +202,7 @@ class PlanVolume:
     run_count: int
     product_quantity: int
     runs_per_copy: int
+    runs_per_job: int
     me: int
     attempts: int
     t2_bpcs: int
@@ -196,40 +215,48 @@ class PlanVolume:
 def derive_plan_volume(
         *,
         run_count: int,
+        runs_per_job: Optional[int] = None,
         product_quantity: int = 1,
         bpc_max_runs: int = 1,
         bpc_me: int = 0,
-        t1_bpc_runs: int = 0,
         virtual: Optional[VirtualT2BPC] = None,
 ) -> PlanVolume:
     """Single source of truth for a plan's production volume (see PlanVolume).
 
-    Callers pass `virtual` (a computed invention result) for T2 plans and
-    omit it for normal (T1) plans.
+    Run-centric: `run_count` is the number of RUNS; launches (jobs) are
+    derived via `runs_per_job` (default = the copy's max_runs). Callers pass
+    `virtual` (a computed invention result) for T2 plans — an invention run
+    is 1 attempt — and omit it for normal (T1) plans.
     """
     run_count = max(0, int(run_count))
     pq = max(1, int(product_quantity))
 
     if virtual is not None:
-        attempts = run_count * max(1, int(t1_bpc_runs))
+        attempts = run_count  # invention run = 1 attempt
         t2_bpcs = int(attempts * virtual.success_chance)  # floor, conservative
         runs_per_copy = max(1, int(virtual.runs))
         me = int(virtual.me)
+        rpj = runs_per_job if runs_per_job is not None else runs_per_copy
+        rpj = max(1, int(rpj))
         total_items = t2_bpcs * runs_per_copy * pq
         return PlanVolume(
             is_invention=True, run_count=run_count, product_quantity=pq,
-            runs_per_copy=runs_per_copy, me=me, attempts=attempts,
-            t2_bpcs=t2_bpcs, total_items=total_items, jobs_root=t2_bpcs,
-            virtual=virtual, success_chance=virtual.success_chance,
+            runs_per_copy=runs_per_copy, runs_per_job=rpj, me=me,
+            attempts=attempts, t2_bpcs=t2_bpcs, total_items=total_items,
+            jobs_root=t2_bpcs, virtual=virtual,
+            success_chance=virtual.success_chance,
         )
 
     runs_per_copy = max(1, int(bpc_max_runs))
     me = int(bpc_me)
-    total_items = run_count * runs_per_copy * pq
+    rpj = runs_per_job if runs_per_job is not None else runs_per_copy
+    rpj = max(1, int(rpj))
+    jobs_root = math.ceil(run_count / rpj) if run_count else 0
+    total_items = run_count * pq
     return PlanVolume(
         is_invention=False, run_count=run_count, product_quantity=pq,
-        runs_per_copy=runs_per_copy, me=me, attempts=0, t2_bpcs=0,
-        total_items=total_items, jobs_root=run_count,
+        runs_per_copy=runs_per_copy, runs_per_job=rpj, me=me, attempts=0,
+        t2_bpcs=0, total_items=total_items, jobs_root=jobs_root,
     )
 
 # ==========================================
@@ -284,7 +311,7 @@ def calculate_invention_cost(
         skill_bonus: Optional[float] = None,
         decryptor_typeid: Optional[int] = None,
         base_chance_override: Optional[float] = None,
-        t1_job_cost_per_attempt: float = 0.0,
+        invention_run_price: float = 0.0,
         region_id: int = DEFAULT_REGION_ID,
 ) -> Optional[VirtualT2BPC]:
     """
@@ -296,7 +323,7 @@ def calculate_invention_cost(
     it avoids double counting), datacores (SDE invention materials of the
     T1 BP), datacore and decryptor prices. The broker fee (app_settings)
     is applied to the MARKET part of the attempt cost (datacores +
-    decryptor); the invention job cost stays tax-free. Then delegates to
+    decryptor); the invention run price stays tax-free. Then delegates to
     compute_virtual_t2_bpc.
 
     Returns None if the T1 blueprint has no invention activity in SDE.
@@ -385,7 +412,7 @@ def calculate_invention_cost(
         datacores=datacores,
         datacore_prices={tid: _price_or_zero(prices, tid) for tid in materials},
         decryptor_price=decryptor_price,
-        t1_job_cost_per_attempt=t1_job_cost_per_attempt,
+        invention_run_price=invention_run_price,
         t2_runs_per_bpc=t2_runs_per_bpc,
         market_fee_multiplier=1.0 + broker_fee,
     )

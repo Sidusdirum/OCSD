@@ -69,14 +69,14 @@ def test_profit_basic(db):
         tree=SIMPLE_TREE,
         total_product_qty=20,
         product_typeid=888,
-        job_cost_per_job=100.0,   # live override for the ROOT job cost
+        run_price=5.0,     # live override: per-run rate (5 ISK/run)
         bpc_max_runs=20,
     )
     # materials: purchase by max_buy (default, side="sell") = 5 * 100 = 500
     assert report.cost_materials == pytest.approx(500.0)
     # root jobs (fallback): pq=1 (no plan) -> jobs = ceil(20/(20*1)) = 1;
-    # job cost is the price of ONE FULL JOB -> 100 * 1
-    assert report.cost_jobs == pytest.approx(100.0)
+    # actual_runs = jobs * max_runs = 1 * 20 = 20; money = run_price * runs = 5 * 20
+    assert report.cost_runs == pytest.approx(100.0)
     assert report.revenue_gross_default == pytest.approx(20000.0)
     assert report.revenue_net_default == pytest.approx(20000.0 * 0.945)
     assert report.cost_bpc == 0.0
@@ -113,50 +113,71 @@ def test_price_modes(db):
 # ==========================================
 
 def test_profit_from_plan(db):
-    """Root jobs come from the plan's run_count (full BPC launches)."""
+    """Root jobs are derived from the plan's run_count (number of runs)."""
     _seed_sde(db)
     _seed_price(db, 888, min_sell=1000.0)
-    dbm.set_job_cost(888, 100.0)   # job cost of the PRODUCT (per full job)
+    dbm.set_run_price(888, 5.0)     # run price of the PRODUCT (per run; 5*20=100 per full job)
 
     plan_id = dbm.create_production_plan(
-        label="Тест", product_typeid=888, run_count=3,
+        label="Тест", product_typeid=888, run_count=60,
         blueprint_bp_typeid=777, blueprint_kind="bpc", activity="manufacturing",
     )
     dbm.upsert_blueprint(777, "bpc", me=0, max_runs=20, base_cost=5000.0)
 
     report = calculate_profit(tree=[], total_product_qty=60,
                               product_typeid=888, scenario_id=plan_id)
-    # jobs = run_count = 3; job cost per FULL job -> 100 * 3
-    assert report.cost_jobs == pytest.approx(100.0 * 3)
+    # run_count=60 runs / runs_per_job=20 -> 3 jobs; actual_runs=60; money = 5 * 60
+    assert report.cost_runs == pytest.approx(5.0 * 60)
     # BPC: base_cost * jobs = 5000 * 3
     assert report.cost_bpc == pytest.approx(15000.0)
 
 
-def test_profit_root_job_cost_override(db):
-    """Explicit job_cost_per_job overrides the DB value (live calc)."""
+def test_profit_money_linear_in_runs_not_capacity(db):
+    """Money is LINEAR in run_count, not jobs*max_runs (capacity).
+
+    run_count=45, max_runs=20 -> jobs=3, capacity=60. Money must be
+    run_price * run_count (10*45=450), NOT run_price * capacity (10*60=600).
+    """
     _seed_sde(db)
     _seed_price(db, 888, min_sell=1000.0)
-    dbm.set_job_cost(888, 100.0)
+    dbm.set_run_price(888, 10.0)   # per-run rate
+    plan_id = dbm.create_production_plan(
+        label="Некратный", product_typeid=888, run_count=45,
+        blueprint_bp_typeid=777, blueprint_kind="bpc", activity="manufacturing",
+    )
+    dbm.upsert_blueprint(777, "bpc", me=0, max_runs=20)
+    report = calculate_profit(tree=[], total_product_qty=45 * 20,
+                              product_typeid=888, scenario_id=plan_id,
+                              bpc_max_runs=20)
+    # jobs = ceil(45/20) = 3 (capacity 60), but money = rate * run_count = 450
+    assert report.cost_runs == pytest.approx(450.0)   # NOT 600.0
+
+
+def test_profit_root_run_price_override(db):
+    """Explicit run_price overrides the DB value (live calc)."""
+    _seed_sde(db)
+    _seed_price(db, 888, min_sell=1000.0)
+    dbm.set_run_price(888, 5.0)
 
     report = calculate_profit(
         tree=[], total_product_qty=20, product_typeid=888,
-        job_cost_per_job=7.0, bpc_max_runs=20,
+        run_price=0.35, bpc_max_runs=20,
     )
-    # override wins over DB (100); fallback jobs = ceil(20/(20*1)) = 1
-    assert report.cost_jobs == pytest.approx(7.0)
+    # override wins over DB (5); actual_runs = 1 * 20 = 20; money = 0.35 * 20 = 7
+    assert report.cost_runs == pytest.approx(7.0)
 
 
-def test_profit_root_job_cost_from_db(db):
-    """Without override the job cost comes from production_job_costs."""
+def test_profit_root_run_price_from_db(db):
+    """Without override the job cost comes from run_costs."""
     _seed_sde(db)
     _seed_price(db, 888, min_sell=1000.0)
-    dbm.set_job_cost(888, 42.0)
+    dbm.set_run_price(888, 2.1)
 
     report = calculate_profit(
         tree=[], total_product_qty=20, product_typeid=888, bpc_max_runs=20,
     )
-    # no plan -> fallback jobs = ceil(20/(20*1)) = 1
-    assert report.cost_jobs == pytest.approx(42.0)
+    # no plan -> fallback jobs = 1; actual_runs = 20; money = 2.1 * 20 = 42
+    assert report.cost_runs == pytest.approx(42.0)
 
 
 def test_profit_root_product_quantity_override(db):
@@ -164,11 +185,11 @@ def test_profit_root_product_quantity_override(db):
     _seed_price(db, 888, min_sell=1000.0)
     report = calculate_profit(
         tree=[], total_product_qty=1000, product_typeid=888,
-        bpc_max_runs=10, job_cost_per_job=1.0,
+        bpc_max_runs=10, run_price=0.1,
         root_product_quantity=100,
     )
-    # jobs = ceil(1000/(10*100)) = 1 -> one full job
-    assert report.cost_jobs == pytest.approx(1.0)
+    # jobs = ceil(1000/(10*100)) = 1; actual_runs = 1 * 10 = 10; money = 0.1 * 10 = 1
+    assert report.cost_runs == pytest.approx(1.0)
 
 
 def test_taxes_from_app_settings(db):
@@ -185,10 +206,10 @@ def test_unknown_plan_falls_back_to_args(db):
     _seed_price(db, 888, min_sell=1000.0)
     report = calculate_profit(
         tree=[], total_product_qty=1, product_typeid=888,
-        scenario_id=999999, job_cost_per_job=10.0,
+        scenario_id=999999, run_price=10.0,
     )
     # runs=1 -> actual=1... but job cost is per FULL job: 10 * jobs(1) = 10
-    assert report.cost_jobs == pytest.approx(10.0)
+    assert report.cost_runs == pytest.approx(10.0)
 
 
 # ==========================================
@@ -213,12 +234,12 @@ def _seed_two_level(db):
     conn.close()
 
 
-def test_profit_per_node_job_costs(db):
-    """cost_jobs = root + produced nodes; node cost from production_job_costs."""
+def test_profit_per_node_run_costs(db):
+    """cost_runs = root + produced nodes; node cost from run_costs."""
     _seed_two_level(db)
     dbm.upsert_blueprint(900, "bpc", me=0, max_runs=10)
-    dbm.set_job_cost(999, 100.0)   # root product 999 (per full job)
-    dbm.set_job_cost(901, 33.0)    # component product 901 (per full job)
+    dbm.set_run_price(999, 10.0)   # root product 999 (per run; 10*10=100 per full job)
+    dbm.set_run_price(901, 3.3)    # component product 901 (per run; 3.3*10=33 per full job)
 
     tree = build_scenario_tree(bp_typeid=950, total_product_qty=100,
                                me=0, bpc_max_runs=10)
@@ -228,19 +249,19 @@ def test_profit_per_node_job_costs(db):
         tree=tree, total_product_qty=100, product_typeid=999,
         bpc_max_runs=10,
     )
-    # root: 10 full jobs x 100 = 1000; node: 4 full jobs x 33 = 132
-    assert report.cost_jobs == pytest.approx(1000.0 + 132.0)
+    # root: actual_runs=100 -> 10 * 100 = 1000; node: actual_runs=40 -> 3.3 * 40 = 132
+    assert report.cost_runs == pytest.approx(1000.0 + 132.0)
 
 
-def test_profit_no_job_costs_zero(db):
-    """No production_job_costs entries -> zero job costs (not crash)."""
+def test_profit_no_run_costs_zero(db):
+    """No run_costs entries -> zero job costs (not crash)."""
     _seed_two_level(db)
     tree = build_scenario_tree(bp_typeid=950, total_product_qty=100,
                                me=0, bpc_max_runs=10)
     report = calculate_profit(
         tree=tree, total_product_qty=100, product_typeid=999, bpc_max_runs=10,
     )
-    assert report.cost_jobs == pytest.approx(0.0)
+    assert report.cost_runs == pytest.approx(0.0)
 
 
 # ==========================================
@@ -250,7 +271,7 @@ def test_profit_no_job_costs_zero(db):
 def test_bpc_shortage(db):
     _seed_two_level(db)
     plan_id = dbm.create_production_plan(
-        label="Дефицит", product_typeid=999, run_count=10,
+        label="Дефицит", product_typeid=999, run_count=100,
         blueprint_bp_typeid=950, blueprint_kind="bpc", activity="manufacturing",
     )
     # BPC: quantity=1, max_runs=10 -> capacity = 10 runs
@@ -260,7 +281,7 @@ def test_bpc_shortage(db):
         tree=[], total_product_qty=100, product_typeid=999,
         scenario_id=plan_id,
     )
-    # jobs = run_count = 10, actual = 100 > capacity 10 -> shortage 90
+    # run_count=100 runs / runs_per_job=10 -> 10 jobs, actual=100 > capacity 10 -> shortage 90
     assert report.bpc_shortage == 90
 
 
@@ -311,8 +332,8 @@ def _make_invention_plan(db, plan_label="Инвент"):
     )
     dbm.save_plan_invention(plan_id, {
         "t1_bp_typeid": 500, "t1_bpc_runs": 1,
-        "t1_invention_job_cost_per_run": 0.0,
-        "t2_manufacturing_job_cost_per_run": 0.0,
+        "t1_invention_run_price": 0.0,
+        "t2_manufacturing_run_price": 0.0,
         "datacore_a_typeid": 1001, "datacore_a_qty": 10,
         "datacore_b_typeid": 1002, "datacore_b_qty": 5,
         "decryptor_typeid": None,
@@ -360,8 +381,8 @@ def test_profit_invention_with_decryptor(db):
     )
     dbm.save_plan_invention(plan_id, {
         "t1_bp_typeid": 500, "t1_bpc_runs": 1,
-        "t1_invention_job_cost_per_run": 0.0,
-        "t2_manufacturing_job_cost_per_run": 0.0,
+        "t1_invention_run_price": 0.0,
+        "t2_manufacturing_run_price": 0.0,
         "datacore_a_typeid": 1001, "datacore_a_qty": 10,
         "datacore_b_typeid": 1002, "datacore_b_qty": 5,
         "decryptor_typeid": 34203,
@@ -397,3 +418,40 @@ def test_profit_invention_error_handled(db):
     assert "chance" in report.invention_error.lower()
     assert report.invention_chance is None
     assert report.cost_bpc == 0.0
+
+
+# ==========================================
+# Step 9 / Step 10 coverage
+# ==========================================
+
+def test_calc_node_bpc_costs_step10():
+    """Step 10: component BPC base_cost summed per launch (tax-free)."""
+    from src.core.profit import _calc_node_bpc_costs
+    tree = [
+        {"produce": True, "has_own_bp": True, "base_cost": 1000.0,
+         "jobs_needed": 4, "children": []},
+        {"produce": True, "has_own_bp": True, "base_cost": 500.0,
+         "jobs_needed": 2, "children": []},
+        {"produce": False, "has_own_bp": False, "children": []},
+    ]
+    # 1000*4 + 500*2 = 5000; purchased node contributes 0
+    assert _calc_node_bpc_costs(tree) == pytest.approx(5000.0)
+
+
+def test_invention_attempt_cost_breakdown_step9():
+    """Step 9: VirtualT2BPC exposes the per-attempt cost breakdown."""
+    from src.core.invention import compute_virtual_t2_bpc
+    v = compute_virtual_t2_bpc(
+        t1_bp_typeid=500, t2_bp_typeid=600, t2_product_typeid=888,
+        base_chance=0.5,
+        datacores=[{"typeid": 1001, "quantity": 10}],
+        datacore_prices={1001: 100.0},
+        decryptor_price=50.0,
+        invention_run_price=20.0,
+        market_fee_multiplier=1.03,
+    )
+    assert v.datacore_cost == pytest.approx(1000.0)      # 10 * 100
+    assert v.decryptor_cost == pytest.approx(50.0)
+    assert v.invention_run_cost == pytest.approx(20.0)   # tax-free
+    assert v.market_broker_cost == pytest.approx((1000.0 + 50.0) * 0.03)
+    assert v.attempt_cost == pytest.approx(20.0 + (1000.0 + 50.0) * 1.03)

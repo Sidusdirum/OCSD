@@ -20,7 +20,7 @@ VALID_PLAN_ACTIVITIES = (ACTIVITY_MANUFACTURING, ACTIVITY_REACTION)
 
 # Дефолтный ключ локации для стоимости запуска работ.
 # Будущее расширение (SCC/facility tax): ключ = system_id/region_id.
-DEFAULT_JOB_COST_LOCATION = "default"
+DEFAULT_LOCATION_KEY = "default"
 
 
 @contextmanager
@@ -330,7 +330,7 @@ def validate_production_limit(bp_typeid: int, requested_runs: int) -> Tuple[bool
 # ==========================================
 # 5. Пользовательские чертежи (таблица `blueprint`)
 #    ВНИМАНИЕ: цена запуска работы здесь НЕ хранится -
-#    это свойство предмета/локации, см. production_job_costs (секция 7.5).
+#    это свойство предмета/локации, см. run_costs (секция 7.5).
 # ==========================================
 
 def upsert_blueprint(
@@ -641,50 +641,53 @@ def resolve_structure_me_bonus(key: Optional[str]) -> float:
 
 
 # ==========================================
-# 7.5 Стоимость запуска работ (production_job_costs)
-#     Job cost - свойство РАБОТЫ по производству предмета (рецепта)
-#     в конкретной локации, а не копии чертежа и не плана.
+# 7.5 Ставка за ран по активностям (run_costs)
+#     run_price - линейная ставка за ОДИН ран активности (manufacturing /
+#     invention / reaction) по предмету (рецепту) в конкретной локации.
+#     Деньги линейны по ранам; упаковка в запуски на ставку не влияет.
 #     location_key: сегодня всегда 'default'; будущие SCC/facility tax -
 #     ключи по системам/регионам.
 # ==========================================
 
-def get_job_cost(
+def get_run_price(
         product_typeid: int,
-        location_key: str = DEFAULT_JOB_COST_LOCATION,
+        activity: str = "manufacturing",
+        location_key: str = DEFAULT_LOCATION_KEY,
 ) -> float:
-    """Цена запуска одной работы по рецепту предмета (0, если не задана)."""
+    """Ставка за один ран активности по предмету (0, если не задана)."""
     with get_connection() as conn:
         row = conn.execute(
-            "SELECT job_cost_per_run FROM production_job_costs "
-            "WHERE product_typeid = ? AND location_key = ?",
-            (product_typeid, location_key),
+            "SELECT run_price FROM run_costs "
+            "WHERE typeid = ? AND activity = ? AND location_key = ?",
+            (product_typeid, activity, location_key),
         ).fetchone()
-        return float(row['job_cost_per_run']) if row else 0.0
+        return float(row['run_price']) if row else 0.0
 
 
-def set_job_cost(
+def set_run_price(
         product_typeid: int,
-        job_cost_per_run: float,
-        location_key: str = DEFAULT_JOB_COST_LOCATION,
+        run_price: float,
+        activity: str = "manufacturing",
+        location_key: str = DEFAULT_LOCATION_KEY,
 ) -> None:
-    """Устанавливает цену запуска работы для предмета (в локации)."""
-    if job_cost_per_run < 0:
-        raise ValueError("job_cost_per_run must be >= 0")
+    """Устанавливает ставку за ран активности для предмета (в локации)."""
+    if run_price < 0:
+        raise ValueError("run_price must be >= 0")
     with get_connection() as conn:
         conn.execute("""
-            INSERT INTO production_job_costs (product_typeid, location_key, job_cost_per_run)
-            VALUES (?, ?, ?)
-            ON CONFLICT(product_typeid, location_key) DO UPDATE SET
-                job_cost_per_run = excluded.job_cost_per_run
-        """, (product_typeid, location_key, job_cost_per_run))
+            INSERT INTO run_costs (typeid, activity, location_key, run_price)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(typeid, activity, location_key) DO UPDATE SET
+                run_price = excluded.run_price
+        """, (product_typeid, activity, location_key, run_price))
 
 
-def list_job_costs(location_key: str = DEFAULT_JOB_COST_LOCATION) -> List[Dict[str, Any]]:
-    """Все заданные цены запуска работ (для отладки/UI)."""
+def list_run_prices(location_key: str = DEFAULT_LOCATION_KEY) -> List[Dict[str, Any]]:
+    """Все заданные ставки за ран (для отладки/UI)."""
     with get_connection() as conn:
         rows = conn.execute(
-            "SELECT * FROM production_job_costs WHERE location_key = ? "
-            "ORDER BY product_typeid",
+            "SELECT * FROM run_costs WHERE location_key = ? "
+            "ORDER BY typeid, activity",
             (location_key,),
         ).fetchall()
         return [dict(r) for r in rows]
@@ -702,13 +705,15 @@ def create_production_plan(
         blueprint_kind: str,
         activity: str,
         structure_me_bonus_key: str = "none",
+        runs_per_job: Optional[int] = None,
 ) -> int:
     """
     Создаёт план, возвращает его id.
 
-    Объём плана выражается ТОЛЬКО через run_count (сколько раз BPC будет
-    запущен ЦЕЛИКОМ). Количество произведённых предметов вычисляется
-    потребителями: run_count * runs_per_copy * product_quantity.
+    Объём плана выражается ТОЛЬКО через run_count = ЧИСЛО РАНОВ (ран — атом
+    выхода/денег). Запуски (джобы) производны и выводятся потребителями через
+    derive_plan_volume: jobs = ceil(run_count / runs_per_job). runs_per_job —
+    ранов на один запуск (NULL = max_runs копии чертёжа).
     """
     if blueprint_kind not in VALID_BLUEPRINT_KINDS:
         raise ValueError(f"Invalid blueprint_kind: {blueprint_kind}. Expected one of {VALID_BLUEPRINT_KINDS}")
@@ -716,16 +721,18 @@ def create_production_plan(
         raise ValueError(f"Invalid plan activity: {activity}. Expected manufacturing or reaction")
     if run_count < 1:
         raise ValueError(f"run_count must be >= 1, got {run_count}")
+    if runs_per_job is not None and runs_per_job < 1:
+        raise ValueError(f"runs_per_job must be >= 1 or None, got {runs_per_job}")
     validate_structure_bonus_key(structure_me_bonus_key)
 
     with get_connection() as conn:
         cur = conn.execute("""
             INSERT INTO production_plan
-                (label, product_typeid, run_count,
+                (label, product_typeid, run_count, runs_per_job,
                  blueprint_bp_typeid, blueprint_kind, activity,
                  structure_me_bonus_key)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (label, product_typeid, run_count,
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (label, product_typeid, run_count, runs_per_job,
               blueprint_bp_typeid, blueprint_kind, activity,
               structure_me_bonus_key))
         return cur.lastrowid
@@ -763,7 +770,7 @@ def update_production_plan(plan_id: int, **fields: Any) -> None:
     Частично обновляет план производства по id.
 
     Разрешённые поля (whitelist):
-        label, product_typeid, run_count,
+        label, product_typeid, run_count, runs_per_job,
         blueprint_bp_typeid, blueprint_kind, activity, is_active,
         structure_me_bonus_key.
 
@@ -777,7 +784,7 @@ def update_production_plan(plan_id: int, **fields: Any) -> None:
     отсутствием исключения.
     """
     allowed = {
-        "label", "product_typeid", "run_count",
+        "label", "product_typeid", "run_count", "runs_per_job",
         "blueprint_bp_typeid", "blueprint_kind", "activity", "is_active",
         "structure_me_bonus_key",
     }
@@ -810,6 +817,15 @@ def update_production_plan(plan_id: int, **fields: Any) -> None:
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError(f"run_count должен быть целым >= 1, получено {value!r}")
         updates["run_count"] = value
+
+    if "runs_per_job" in fields:
+        value = fields["runs_per_job"]
+        if value is not None:
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(
+                    f"runs_per_job должен быть целым >= 1 или None, получено {value!r}"
+                )
+        updates["runs_per_job"] = value
 
     if "blueprint_bp_typeid" in fields:
         value = fields["blueprint_bp_typeid"]
@@ -947,14 +963,14 @@ def save_plan_invention(plan_id: int, params: Dict[str, Any]) -> None:
     """
     Сохраняет/обновляет параметры инвеента для плана.
     params должен содержать ключи:
-      t1_bp_typeid, t1_bpc_runs, t1_invention_job_cost_per_run,
-      t2_manufacturing_job_cost_per_run, datacore_a_typeid, datacore_a_qty,
+      t1_bp_typeid, t1_bpc_runs, t1_invention_run_price,
+      t2_manufacturing_run_price, datacore_a_typeid, datacore_a_qty,
       datacore_b_typeid, datacore_b_qty, decryptor_typeid (Optional),
       t2_bp_typeid, t2_product_typeid
     """
     required = {
-        "t1_bp_typeid", "t1_bpc_runs", "t1_invention_job_cost_per_run",
-        "t2_manufacturing_job_cost_per_run", "datacore_a_typeid", "datacore_a_qty",
+        "t1_bp_typeid", "t1_bpc_runs", "t1_invention_run_price",
+        "t2_manufacturing_run_price", "datacore_a_typeid", "datacore_a_qty",
         "datacore_b_typeid", "datacore_b_qty", "t2_bp_typeid", "t2_product_typeid",
     }
     missing = required - set(params.keys())
@@ -967,7 +983,7 @@ def save_plan_invention(plan_id: int, params: Dict[str, Any]) -> None:
         conn.execute("""
             INSERT INTO plan_invention (
                 plan_id, t1_bp_typeid, t1_bpc_runs,
-                t1_invention_job_cost_per_run, t2_manufacturing_job_cost_per_run,
+                t1_invention_run_price, t2_manufacturing_run_price,
                 datacore_a_typeid, datacore_a_qty,
                 datacore_b_typeid, datacore_b_qty,
                 decryptor_typeid, t2_bp_typeid, t2_product_typeid
@@ -975,8 +991,8 @@ def save_plan_invention(plan_id: int, params: Dict[str, Any]) -> None:
             ON CONFLICT(plan_id) DO UPDATE SET
                 t1_bp_typeid = excluded.t1_bp_typeid,
                 t1_bpc_runs = excluded.t1_bpc_runs,
-                t1_invention_job_cost_per_run = excluded.t1_invention_job_cost_per_run,
-                t2_manufacturing_job_cost_per_run = excluded.t2_manufacturing_job_cost_per_run,
+                t1_invention_run_price = excluded.t1_invention_run_price,
+                t2_manufacturing_run_price = excluded.t2_manufacturing_run_price,
                 datacore_a_typeid = excluded.datacore_a_typeid,
                 datacore_a_qty = excluded.datacore_a_qty,
                 datacore_b_typeid = excluded.datacore_b_typeid,
@@ -988,8 +1004,8 @@ def save_plan_invention(plan_id: int, params: Dict[str, Any]) -> None:
             plan_id,
             params["t1_bp_typeid"],
             params["t1_bpc_runs"],
-            params["t1_invention_job_cost_per_run"],
-            params["t2_manufacturing_job_cost_per_run"],
+            params["t1_invention_run_price"],
+            params["t2_manufacturing_run_price"],
             params["datacore_a_typeid"],
             params["datacore_a_qty"],
             params["datacore_b_typeid"],
@@ -1066,7 +1082,7 @@ def create_user_bpc(
     Возвращает id BPC (= bp_typeid). Label не хранится - имя формируется
     из данных чертежа (см. _blueprint_label).
     Цена копии (base_cost) и эффективность - свойства чертежа; стоимость
-    запуска работы - свойство предмета (production_job_costs), здесь не хранится.
+    запуск работы - свойство предмета (run_costs), здесь не хранится.
     """
     upsert_blueprint(
         bp_typeid=bp_typeid,

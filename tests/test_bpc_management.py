@@ -5,8 +5,8 @@ Volume model under test:
   (run_count * runs_per_copy * product_quantity);
 - BPC copy params (me/te/max_runs/base_cost) belong to the blueprint entry;
   create_scenario NEVER overwrites an existing copy;
-- job cost is the price of ONE FULL JOB: stored via set_job_cost
-  (production_job_costs), an item property;
+- job cost is the price of ONE FULL JOB: stored via set_run_price
+  (run_costs), an item property;
 - error messages are in English.
 """
 import sys
@@ -55,13 +55,13 @@ def _seed_sde(db):
 
 def test_create_scenario_keeps_existing_bpc_params(db):
     """Existing BPC copy is never modified by create_scenario;
-    job cost goes to production_job_costs (item property)."""
+    job cost goes to run_costs (item property)."""
     _seed_sde(db)
     dbm.upsert_blueprint(777, "bpc", me=5, max_runs=10, base_cost=123.0)
 
     sid = create_scenario(
         bp_typeid=777, label="Gila", run_count=2,
-        user_bpc_id=777, job_cost_per_job=1500.0,
+        user_bpc_id=777, run_price=1500.0,
     )
 
     # copy untouched
@@ -71,7 +71,7 @@ def test_create_scenario_keeps_existing_bpc_params(db):
     assert entry['base_cost'] == pytest.approx(123.0)
 
     # job cost stored as item property
-    assert dbm.get_job_cost(888) == pytest.approx(1500.0)
+    assert dbm.get_run_price(888) == pytest.approx(1500.0)
 
     # compat view reflects both sources
     s = get_scenario_by_id(sid)
@@ -84,7 +84,7 @@ def test_create_scenario_keeps_existing_bpc_params(db):
     # derived volume: 2 * 10 runs * 20 pq = 400
     assert s['total_product_qty'] == 400
     assert s['user_bpc_id'] == 777
-    assert s['job_cost_per_run'] == pytest.approx(1500.0)
+    assert s['run_price'] == pytest.approx(1500.0)
     assert s['product_typeid'] == 888
     assert s['product_name'] == "Тест"
     assert s['status'] == "planned"
@@ -95,13 +95,13 @@ def test_create_scenario_creates_missing_copy_with_defaults(db):
     """Missing BPC copy is created with defaults."""
     _seed_sde(db)
     sid = create_scenario(777, "New", 1, user_bpc_id=None,
-                          job_cost_per_job=50.0)
+                          run_price=50.0)
     entry = dbm.get_blueprint_entry(777, "bpc")
     assert entry is not None
     assert entry['max_runs'] == 1          # default
     assert entry['me'] == 0
     assert entry['base_cost'] == 0.0
-    assert dbm.get_job_cost(888) == pytest.approx(50.0)
+    assert dbm.get_run_price(888) == pytest.approx(50.0)
     assert get_scenario_by_id(sid)['bp_typeid'] == 777
 
 
@@ -168,7 +168,7 @@ def test_delete_plan(db):
     assert list_all_scenarios() == []
 
     # NOTE: job cost survives plan deletion (it is an item property)
-    assert dbm.get_job_cost(888) >= 0.0
+    assert dbm.get_run_price(888) >= 0.0
 
 
 def test_get_plan_full(db):

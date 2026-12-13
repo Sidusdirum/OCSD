@@ -19,7 +19,7 @@
 - HEAD репо: Build 20261211.0.4 (актуализируется пользователем).
 - Рефакторинг модели данных ЗАВЕРШЁН; проект перешёл на фазный путь
   (отвязались от нумерации шагов roadmap).
-- Все тесты зелёные (125: test_aggregate_reactions.py, test_structure_bonus.py).
+- Все тесты зелёные (133: test_aggregate_reactions.py, test_structure_bonus.py).
 - Пулинг реакций реализован (код не теряем); обобщение в глобальный неттинг
   — фаза Global-tree.
 - Краткосрочная задача закрыта и ПРИНЯТА на живых данных: настройки
@@ -32,12 +32,18 @@
   с разбивкой налогов; палитра/типографика стандартизированы (QSS-классы +
   PALETTE, без хардкод-hex на страницах); формула шанса инвента —
   мультипликативная (живая сверка 73.1% подтверждена пользователем).
-- Текущая фаза: **Run-model** — дизайн-док docs/5_Run_model.md готов, код ещё
-  не пишется.
-- Следующая фаза: **Global-tree** (docs/6_Global_tree.md): Blueprints UI,
+- Текущая фаза: **Run-model** — ПОЛНОСТЬЮ ЗАВЕРШЁН (код + тесты, 133 passed +
+  live-БД/верификация, Этап 8 закрыт). Деньги линейны по ранам (cost =
+  run_count × run_price per-activity); шаги 9/10 сделаны; runs_per_job-поле
+  в UI убрано (backend инертен, дефолт max_runs); reaction run cost —
+  activity='reaction', за ран.
+- Следующая фаза: **Data-reform** (docs/6_Data_reform.md, фаза 6): разделение
+  БД на три (Main/SDE/Market) + переименование Blueprints.sqlite → Main.sqlite;
+  инфраструктурная, делаем ДО Global-tree. Решения — §8 дока.
+- Затем: **Global-tree** (docs/7_Global_tree.md, фаза 7): Blueprints UI,
   классификация T2-компонентов, склад/глобальный неттинг.
 - Доки перестроены под фазы: development.md (бывш. refactoring.md),
-  5_Run_model.md, 6_Global_tree.md.
+  5_Run_model.md, 6_Data_reform.md, 7_Global_tree.md.
 
 ## 2. Что сделано (история рефакторинга)
 
@@ -63,12 +69,14 @@
   (склад/глобальный неттинг). Детали — development.md §1, 5_Run_model.md.
 - Объём/попытки/jobs_root — ТОЛЬКО через derive_plan_volume.
 - Инвент — параметр плана, не узел дерева; для T2 объём = полный выпуск.
-- Job cost = цена полного запуска; множитель cost_jobs — число ДЖОБОВ.
-- production_job_costs keyed by (product, location_key='default').
+- Run price = цена ОДНОГО рана (per-activity: manufacturing/invention/reaction);
+  деньги линейны по ранам: cost_runs = run_count × run_price (не по ёмкости
+  запусков). Таблица run_costs keyed by (typeid, activity, location_key).
 - is_active = «план в пуле» (активных много).
 - Логи ядра — English; ядро не знает о GUI.
 - Реакции пулятся на уровне пула (aggregate): пер-план деревья не
-  трогаются; fee reaction-джобы — на гранулярности батча (дефолт 0).
+  трогаются; run cost реакции (activity='reaction', за ран) — на гранулярности
+  батча (дефолт 0).
 - ME-бонус структур — свойство ПЛАНА (ключ в production_plan), проценты
   в app_settings; применяется после ME BPC только к материалам корня;
   per-node ME — отдельная будущая история. Инвент-бонус навыков — глобальный
@@ -86,10 +94,13 @@
 
 ## 4. Открытые вопросы / ближайшее
 
-- Текущая фаза: **Run-model** — код по дизайн-доку docs/5_Run_model.md (раны +
-  МЕ компонентов, run_price per-activity, явный runs_per_job, surplus-заготовка,
-  шаг 10 base_cost — постараться, шаг 9 инвент-детализация — мин./опц.).
-- Следующая фаза: **Global-tree** (docs/6_Global_tree.md): Blueprints UI,
+- Текущая фаза: **Run-model** — ПОЛНОСТЬЮ ЗАВЕРШЁН (раны + МЕ компонентов,
+  run_price per-activity, шаги 9/10, live-БД/верификация). runs_per_job-поле
+  в UI убрано (решение), backend инертен (дефолт max_runs).
+- Следующая фаза: **Data-reform** (docs/6_Data_reform.md, фаза 6): разделение
+  БД на три (Main/SDE/Market) + переименование Blueprints.sqlite → Main.sqlite;
+  инфраструктурная, делаем ДО Global-tree. Решения — §8 дока.
+- Затем: **Global-tree** (docs/7_Global_tree.md, фаза 7): Blueprints UI,
   классификация T2-компонентов, склад/глобальный неттинг (впитывание пулинга
   реакций), слои компонентов.
 - После Global-tree: чистка compat-слоя (бывш. шаг 7); слои производства — позже.

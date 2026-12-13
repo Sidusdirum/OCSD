@@ -122,7 +122,15 @@ attempt_cost (инвент): `run_price_inv + (datacores + decryptor) × (1 + br
 
 ## 6. Раны + МЕ компонентов (боль #3)
 
-Сейчас: плата за джобу компонента = get_job_cost(продукт_узла), дефолт 0,
+> **СТАТУС (реализовано частично):** backend componentного run_price есть
+> (profit._calc_node_run_costs / aggregate._node_jobs: get_run_price(продукт
+> узла) × runs); шаг 10 (base_cost компонентов в cost_bpc) сделан.
+> **UI-ввода run_price для компонентов и реакций НЕТ** (принято как не-
+> критично) — in-house компоненты молча считаются с нулевой ставкой, пока не
+> заданы вручную в run_costs. Явные per-node тройки «копия BPC + runs_per_job
+> + run_price узла» — отложены (Global-tree).
+
+Изначально (до Run-model): плата за джобу компонента = get_job_cost(продукт_узла), дефолт 0,
 **ввода нет** (в редакторе Job cost только для корня) → in-house компоненты
 молча с нулевой джобой. МЕ компонента есть в tree_builder (per-node), но
 привязка неявная (один BPC на typeid).
@@ -139,6 +147,13 @@ attempt_cost (инвент): `run_price_inv + (datacores + decryptor) × (1 + br
 ---
 
 ## 7. runs_per_job (ослабление «всегда на все раны»)
+
+> **СТАТУС (реализовано):** поле `runs_per_job` в UI **УБРАНО** (решение) — план
+> всегда на полном запуске (runs_per_job = max_runs). Backend-поддержка **инертна**
+> (`derive_plan_volume`/`tree_builder`/`db_manager` параметр принимают, дефолт =
+> max_runs) — пригодится для минимизации surplus в Global-tree. «Последний запуск
+> неполный» на уровне UI не реализован: материалы считаются на полные запуски
+> (см. development.md §4 п.16).
 
 - План (и каждый узел) задаёт `runs_per_job` (1..max_runs), дефолт = max_runs
   (как сейчас на практике).
@@ -160,13 +175,17 @@ attempt_cost (инвент): `run_price_inv + (datacores + decryptor) × (1 + br
 
 ## 9. Шаги 9 и 10 (бывш. roadmap) в Run-model
 
+> **СТАТУС: оба реализованы.** Шаг 10 — base_cost компонентных BPC аддитивно
+> в cost_bpc (_calc_node_bpc_costs). Шаг 9 — разбивка attempt_cost полями в
+> VirtualT2BPC / ProfitReport (invention run / датакоры / декриптор / broker).
+
 - **Шаг 10 (сквозной учёт BPC-стоимостей):** добавить base_cost компонентных
   BPC в учёт затрат (аддитивно). Цель «постараться», не блокёр. Политика учёта:
   base_cost — свойство acquisition копии (не рыночная сделка, налог неруется).
 - **Шаг 9 (инвент-детализация):** МИНИМАЛЬНО — разбивка attempt_cost на
   составляющие (invention run cost / датакоры / декриптор / broker на рыночную
   часть) как поля в VirtualT2BPC / ProfitReport. Это бесплатный побочный продукт
-  run_price per-activity. Аддитивно (T2 не ломаем). Опциональный минимальный показ; полная строка «Invention job costs» в саммари — опционально / Global-tree.
+  run_price per-activity. Аддитивно (T2 не ломаем). Опциональный минимальный показ; полная строка «Invention run costs» в саммари — опционально / Global-tree.
   Если want держим Run-model тощим — шаг 9 можно отложить (не ядро).
 
 ---
@@ -181,8 +200,8 @@ attempt_cost (инвент): `run_price_inv + (datacores + decryptor) × (1 + br
 | **tree_builder** | ceil per-запуск с явным runs_per_job; сырьё per-ран × runs |
 | **profit** | cost = runs × run_price; Taxes НЕ трогаем; step 10 (base_cost), step 9 (attempt_cost breakdown) |
 | **aggregate** | пулинг реакций работает поверх; компонентные run_price |
-| **editor UI** | ввод runs / runs_per_job / run_price (план + узлы); сводка surplus-заготовка |
-| **tests** | ~125 обновить (эталон меняется) — самый большой кусок |
+| **editor UI** | ввод runs / run_price (план); **поле runs_per_job УБРАНО** (решение, backend инертен); surplus-сводка — см. development.md §4 п.16 |
+| **tests** | 133 (готово; эталон обновлён под run-model) |
 | **docs** | ocsd.md — после кода; этот док + development.md синхронно |
 
 ---
