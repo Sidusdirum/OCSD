@@ -28,6 +28,5 @@ def _makedirs_no_mode(path, *args, **kwargs):
     kwargs.pop("mode", None)
     return _orig_os_makedirs(path, *args, **kwargs)
 
-
 os.mkdir = _mkdir_no_mode
 os.makedirs = _makedirs_no_mode
