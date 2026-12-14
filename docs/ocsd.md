@@ -8,26 +8,12 @@
 поузловым расчётом себестоимости, пул-агрегацией («завод») и отладочной
 панелью логирования.
 
-История: проект прошёл рефакторинг модели данных (см. development.md).
-Старые таблицы (production_scenarios, user_bpc, scenario_*) заменены на
-production_plan + blueprint + plan_strategy + plan_invention. Модель объёма
-производства переведена на run_count (число РАНов — атом денег/выхода);
-стоимость работ — таблица run_costs (run_price per-activity, за ран). Живая верификация
-математики (T1 и T2) проведена декабрь 2026: базовые цепочки подтверждены на
-реальных данных; T2-инвент встроен в редактор планов (v0).
-
-Далее закрыты шаги 2–4 roadmap: update_production_plan (полное обновление
-плана, а не только создание), остаток PlanEditor (восстановление инвент-блока
-при загрузке, пул-переключатель, фиксы стратегии/сброса состояния) и
-Overview → PoolReport (рендер пула активных планов). Введён ЕДИНЫЙ ИСТОЧНИК
-ИСТИНЫ объёма плана — invention.derive_plan_volume (PlanVolume), общий для
-редактора, profit.py и агрегатора; это устранило расхождение чисел
-«редактор ↔ овервью».
-Далее закрыта краткосрочная задача вне roadmap: глобальные настройки
-(страница Settings) — налоги, ME-бонусы структур (4 категории, выбор per-plan
-комбобоксом «Structure ME bonus» в редакторе) и бонус навыков Skills &
-Implants к инвенту; бонусы подключены к tree_builder (материалы корня,
-после ME BPC) и к формуле шанса инвента.
+История (кратко): рефакторинг модели данных завершён; фаза Run-model
+(ран-центричная модель, run_price per-activity) завершена; объём плана —
+единый источник invention.derive_plan_volume (PlanVolume), общий для
+редактора, profit.py и агрегатора; настройки (налоги, ME-бонусы структур,
+Skills & Implants) и мультипликативная формула шанса инвента приняты на
+живых данных. Статус и план — development.md; следующая фаза — Data-reform.
 
 ## 2. Структура проекта
 
@@ -39,7 +25,7 @@ Implants к инвенту; бонусы подключены к tree_builder (�
     │   ├── setup_staticdata.py      # Загрузка SDE (JSONL → нормализованные таблицы)
     │   ├── setup_marketdata.py      # Загрузка цен Fuzzwork
     │   └── setup_icons.py           # Скачивание иконок EVE
-    ├── tests/                       # pytest: core-модули (~105 тестов)
+    ├── tests/                       # pytest: core-модули (133 теста)
     │   ├── test_db_manager.py
     │   ├── test_db_manager_step2.py
     │   ├── test_db_manager_step3.py  # update_production_plan
@@ -52,15 +38,19 @@ Implants к инвенту; бонусы подключены к tree_builder (�
     │   ├── test_blueprints.py
     │   ├── test_bpc_management.py
     │   ├── test_job_costs.py
+    │   ├── test_run_model_ceil.py
+    │   ├── test_structure_bonus.py
+    │   ├── test_esi_client.py
     │   └── test_debug_console.py
     ├── docs/
-    │   ├── handoff.md               # Передача контекста между чатами и агентами
-    │   ├── skills.md                # Роли, компетенции и правила совместной работы
+    │   ├── development.md           # План разработки (хаб): статус, фазы, Known Issues
     │   ├── ocsd.md                  # Этот файл (архитектура)
-    │   ├── development.md           # Процесс разработки, фазы, Known Issues
-    │   ├── 5_Run_model.md           # Дизайн-док фазы Run-model (завершена)
-    │   ├── 6_Data_reform.md         # Док фазы Data-reform (следующая)
-    │   └── 7_Global_tree.md         # Док фазы Global-tree
+    │   ├── 6_Data_reform.md         # Дизайн-док фазы 6 (следующая)
+    │   ├── 7_Global_tree.md         # Дизайн-док фазы 7
+    │   ├── 7_Global-tree-plus.md    # UI цен ранов и МЕ компонентов/реакций
+    │   ├── esi.md                   # План ESI-клиента (самодостаточный)
+    │   ├── skills.md                # Роли и правила совместной работы
+    │   └── archive/                 # Доки завершённых фаз (не читать)
     ├── src/
     │   ├── core/
     │   │   ├── tree_builder.py      # Per-node дерево производства (+ цены узлов)
@@ -74,7 +64,7 @@ Implants к инвенту; бонусы подключены к tree_builder (�
     │   ├── db/
     │   │   ├── db_manager.py        # Все запросы; commit в get_connection
     │   │   └── market.py            # Цены и регионы
-    │   └── gui/
+    │   ├── gui/
     │       ├── main_window.py       # Окно, сайдбар, отладочная панель
     │       ├── debug_console.py     # Лог-панель (logging handler для Qt)
     │       ├── theme.py / style_loader.py / window_chrome.py / styles/
@@ -84,6 +74,8 @@ Implants к инвенту; бонусы подключены к tree_builder (�
     │           ├── overview.py      # Пул-отчёт (PoolReport) + список планов
     │           ├── scenario_editor.py # Редактор планов (per-plan UI, T1+T2)
     │           └── settings_page.py # Глобальные настройки (налоги, бонусы)
+    │   ├── esi/                     # ESI-клиент (async, ETag-кеш)
+    │   ├── console_ui/              # Legacy console UI (удаляется на чистке)
     └── data/
         ├── sql/Blueprints.sqlite    # База данных
         ├── static/                  # SDE JSONL
@@ -558,50 +550,30 @@ tests/test_aggregate_reactions.py.
 
 ## 9. Известные ограничения / Known Issues
 
-Полный список грабель и решений — в docs/development.md (§4 Known Issues).
-Кратко:
+Полный список грабель и решений — docs/development.md §5; читать перед правками.
+Ключевые:
 
-- Время производства считается только по корневому чертежу
-  (time_seconds не участвует в себестоимости).
+- Время производства — только по корневому чертежу (time_seconds в
+  себестоимость не входит).
 - Стратегия глобальна по typeid (не по пути в дереве).
-- Реакции работают как УЗЛЫ manufacturing-деревьев; реакция как корень
-  плана BROKEN (пустое дерево) и ждёт починки расчёта + UI. Пер-айтем
-  моделирование реакций не согласовано с реальностью (реальные запуски
-  оптовые на пул) — решение и план пулинга: 7_Global_tree.md §4.
-- Реакции не рекурсятся вглубь (сырьё реакций — листья).
-- cost_bpc: корневой BPC + base_cost компонентных теперь суммируются (шаг 10,
-  аддитивно; base_cost — свойство acquisition копии, без налога).
-- Инвент — параметр плана, не узел дерева; разбивка attempt_cost (invention run /
-  датакоры / декриптор / broker на рыночную часть) выведена полями в
-  VirtualT2BPC / ProfitReport (шаг 9, минимально).
-- Конкретный id пользовательского T1 BPC не хранится в plan_invention —
-  при загрузке T2-плана T1 BPC подбирается по runs-per-copy (полное решение —
-  колонка t1_bpc_id, отложено).
+- Реакции — узлы manufacturing-деревьев, не рекурсятся вглубь (сырьё —
+  листья); реакция-корень BROKEN (устарел, не чиним).
+- cost_bpc аддитивно включает base_cost компонентных BPC (без налога);
+  разбивка attempt_cost инвента — поля в VirtualT2BPC / ProfitReport.
+- Конкретный id T1 BPC в plan_invention не хранится — при загрузке
+  T2-плана подбирается по runs-per-copy (колонка t1_bpc_id отложена).
 - Совместимый слой bpc_management («сценарии») — transitional, удаляется
-  после перехода GUI на нативный API (blueprints.py / aggregate.py).
+  после перехода GUI на нативный API.
 - Формула шанса инвента мультипликативная: base × (1 + skills) × dec_mult
-  (живая сверка: 34% × 1.433 × 1.5 = 73.1%).
-- Перебор при неполном заполнении джобы (и остаток T1 BPC после floor при
-  инвенте) остаётся «в никуда» (без трекинга) — консервативно осознанно.
-- Декрипторы захардкожены в setup_sql; инцидент рассинхрона name↔typeid
-  закрыт эталонными данными, защита — тест-эталон + будущий SDE-импорт
-  (development.md, в будущее).
+  (живая сверка: 73.1%).
+- Перебор при неполном заполнении джобы (и остаток T1 BPC после floor) —
+  «в никуда», консервативно осознанно.
+- Декрипторы захардкожены в setup_sql; защита — тест-эталон + будущий
+  SDE-импорт.
 
 ## 10. Дорожная карта (фазы)
 
-Рефакторинг модели данных завершён. Проект идёт по фазам (привязка к версиям
-приложения); полная карта фаз, принципы и Known Issues — в docs/development.md
-(§1 План фаз, §4 Known Issues).
-
-- **Фаза 5 — Run-model**: РЕАЛИЗОВАН (код + тесты). Деньги линейны по ранам
-  (run_price per-activity); поле runs_per_job в UI убрано (backend инертен).
-  Детали — docs/5_Run_model.md.
-- **Фаза 6 — Data-reform** (следующая): разделение БД на три (Main/SDE/Market)
-  + переименование Blueprints.sqlite → Main.sqlite. Док — docs/6_Data_reform.md.
-- **Фаза 7 — Global-tree:** экран Blueprints (UI), классификация T2-компонентов,
-  склад/глобальный неттинг (впитывание пулинга реакций), слои компонентов.
-  Док — docs/7_Global_tree.md.
-- **После Global-tree:** чистка compat-слоя (бывш. шаг 7); слои производства
-  (рефайн/топливо) — позже.
-- **В будущее:** импорт SDE вместо хардкода (бывш. фаза II-A). Реакции как корень
-  (бывш. шаг 8) — устарели.
+Полная карта фаз, решения и Known Issues — docs/development.md (§3, §5).
+Кратко: Run-model (завершена) → Data-reform (следующая, 6_Data_reform.md) →
+Global-tree (7_Global_tree.md) + Global-tree-plus (7_Global-tree-plus.md) →
+чистка compat-слоя. Импорт SDE — в будущее; реакции как корень — устарели.

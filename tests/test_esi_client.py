@@ -283,7 +283,7 @@ def test_load_esi_contact_email_empty_string(monkeypatch):
 def test_build_user_agent_with_email(monkeypatch):
     monkeypatch.setattr("src.esi.client.load_esi_contact_email", lambda: "pilot@example.com")
     ua = build_user_agent()
-    assert ua == "EveMarketRadar/0.1.0 (pilot@example.com)"
+    assert ua == "OCSD Industry/0.1.0 (pilot@example.com)"
 
 
 def test_build_user_agent_without_email(monkeypatch):
@@ -295,7 +295,7 @@ def test_build_user_agent_without_email(monkeypatch):
 def test_client_picks_up_user_agent_from_secrets(monkeypatch):
     monkeypatch.setattr("src.esi.client.load_esi_contact_email", lambda: "pilot@example.com")
     client = ESIClient()  # без явного user_agent
-    assert client.user_agent == "EveMarketRadar/0.1.0 (pilot@example.com)"
+    assert client.user_agent == "OCSD Industry/0.1.0 (pilot@example.com)"
 
 
 # --- integration: реальный ESI ---
