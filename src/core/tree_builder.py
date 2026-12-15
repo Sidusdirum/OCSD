@@ -119,14 +119,14 @@ def _node_bp_params(child_bp_typeid: int) -> Dict[str, Any]:
     if entry:
         me = entry['me']
         max_runs = entry['max_runs']
-        base_cost = entry.get('base_cost', 0.0) or 0.0
+        bpc_cost = entry.get('bpc_cost', 0.0) or 0.0
     else:
-        me, max_runs, base_cost = 0, 1, 0.0
+        me, max_runs, bpc_cost = 0, 1, 0.0
 
     return {
         "me": me,
         "max_runs": max_runs,
-        "base_cost": base_cost,
+        "bpc_cost": bpc_cost,
         "product_quantity": product_quantity,
         "has_me": has_me,
     }
@@ -218,7 +218,7 @@ def _build_nodes(
             node.update({
                 "me": params['me'],
                 "max_runs": params['max_runs'],
-                "base_cost": params['base_cost'],
+                "bpc_cost": params['bpc_cost'],
                 "product_quantity": pq,
                 "jobs_needed": jobs_node,
                 "actual_runs": actual_runs,

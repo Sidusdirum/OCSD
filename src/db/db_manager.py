@@ -161,11 +161,16 @@ def find_manufacturable_products(search_text: str, limit: int = 20) -> List[Dict
 # ==========================================
 
 def find_bp_by_product(product_typeid: int) -> Optional[int]:
-    """Находит blueprint_typeid по product_typeid для manufacturing."""
+    """Находит blueprint_typeid по product_typeid для manufacturing.
+
+    Детерминированно: первый по blueprint_typeid (концепция «1 БПЦ на
+    предмет»; при мультипличности см. get_blueprint_map_for_products).
+    """
     with get_connection() as conn:
         row = conn.execute(
             "SELECT blueprint_typeid FROM blueprint_products "
-            "WHERE activity = 'manufacturing' AND product_typeid = ? LIMIT 1",
+            "WHERE activity = 'manufacturing' AND product_typeid = ? "
+            "ORDER BY blueprint_typeid LIMIT 1",
             (product_typeid,),
         ).fetchone()
         return row['blueprint_typeid'] if row else None
@@ -207,17 +212,35 @@ def get_materials_for_blueprint(bp_typeid: int, activity: str = ACTIVITY_MANUFAC
 
 
 def get_blueprint_map_for_products(product_typeids: List[int]) -> Dict[int, int]:
-    """Пакетно: {product_typeid: blueprint_typeid} для manufacturing."""
+    """Пакетно: {product_typeid: blueprint_typeid} для manufacturing.
+
+    Детерминированно: при нескольких BP на один предмет побеждает ПЕРВЫЙ по
+    blueprint_typeid (концепция «1 БПЦ на предмет»); остальные логируются
+    как warning. Браузер Blueprints использует то же правило.
+    """
     if not product_typeids:
         return {}
     placeholders = ",".join("?" * len(product_typeids))
     with get_connection() as conn:
         rows = conn.execute(
             f"SELECT product_typeid, blueprint_typeid FROM blueprint_products "
-            f"WHERE activity = 'manufacturing' AND product_typeid IN ({placeholders})",
+            f"WHERE activity = 'manufacturing' "
+            f"AND product_typeid IN ({placeholders}) "
+            f"ORDER BY product_typeid, blueprint_typeid",
             product_typeids,
         ).fetchall()
-    return {r['product_typeid']: r['blueprint_typeid'] for r in rows}
+    result: Dict[int, int] = {}
+    for r in rows:
+        tid = r['product_typeid']
+        if tid in result:
+            log.warning(
+                "Multiple manufacturing BPs for product %s: keeping %s, "
+                "ignoring %s (1-BPC-per-item rule)",
+                tid, result[tid], r['blueprint_typeid'],
+            )
+            continue
+        result[tid] = r['blueprint_typeid']
+    return result
 
 
 def get_activity_info(bp_typeid: int, activity: str) -> Optional[Dict[str, Any]]:
@@ -378,7 +401,7 @@ def upsert_blueprint(
         te: int = 0,
         max_runs: int = 1,
         source: Optional[str] = None,
-        base_cost: float = 0.0,
+        bpc_cost: float = 0.0,
         quantity: int = 1,
 ) -> None:
     """Создаёт или обновляет запись пользовательского чертежа."""
@@ -392,16 +415,16 @@ def upsert_blueprint(
     with get_connection() as conn:
         conn.execute("""
             INSERT INTO blueprint (bp_typeid, kind, me, te, max_runs, source,
-                                   base_cost, quantity)
+                                   bpc_cost, quantity)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(bp_typeid, kind) DO UPDATE SET
                 me = excluded.me,
                 te = excluded.te,
                 max_runs = excluded.max_runs,
                 source = excluded.source,
-                base_cost = excluded.base_cost,
+                bpc_cost = excluded.bpc_cost,
                 quantity = excluded.quantity
-        """, (bp_typeid, kind, me, te, max_runs, source, base_cost, quantity))
+        """, (bp_typeid, kind, me, te, max_runs, source, bpc_cost, quantity))
 
 
 def get_blueprint_entry(bp_typeid: int, kind: str) -> Optional[Dict[str, Any]]:
@@ -420,11 +443,11 @@ def find_identical_blueprint(
         me: int,
         te: int,
         max_runs: int,
-        base_cost: float,
+        bpc_cost: float,
 ) -> Optional[Dict[str, Any]]:
     """
     Ищет чертёж с точно такими же параметрами.
-    base_cost сравнивается с допуском 0.01.
+    bpc_cost сравнивается с допуском 0.01.
     """
     with get_connection() as conn:
         row = conn.execute("""
@@ -434,9 +457,9 @@ def find_identical_blueprint(
               AND me = ?
               AND te = ?
               AND max_runs = ?
-              AND ABS(base_cost - ?) < 0.01
+              AND ABS(bpc_cost - ?) < 0.01
             LIMIT 1
-        """, (bp_typeid, kind, me, te, max_runs, base_cost)).fetchone()
+        """, (bp_typeid, kind, me, te, max_runs, bpc_cost)).fetchone()
         return dict(row) if row else None
 
 
@@ -454,10 +477,10 @@ def list_blueprints(kind: Optional[str] = None) -> List[Dict[str, Any]]:
 def update_blueprint_fields(bp_typeid: int, kind: str, **fields: Any) -> bool:
     """
     Частично обновляет запись чертежа.
-    Разрешённые поля: me, te, max_runs, source, base_cost, quantity.
+    Разрешённые поля: me, te, max_runs, source, bpc_cost, quantity.
     Возвращает True, если запись существовала и была обновлена.
     """
-    allowed = {"me", "te", "max_runs", "source", "base_cost", "quantity"}
+    allowed = {"me", "te", "max_runs", "source", "bpc_cost", "quantity"}
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:
         return False
@@ -540,7 +563,7 @@ def get_effective_blueprint(
                 ubp.te,
                 ubp.max_runs,
                 ubp.source,
-                ubp.base_cost,
+                ubp.bpc_cost,
                 ubp.quantity,
                 b.max_production_limit,
                 a.time_seconds,
@@ -702,6 +725,24 @@ def get_run_price(
         return float(row['run_price']) if row else 0.0
 
 
+def has_run_price(
+        product_typeid: int,
+        activity: str = "manufacturing",
+        location_key: str = DEFAULT_LOCATION_KEY,
+) -> bool:
+    """Есть ли строка цены рана для предмета (независимо от значения).
+
+    Отличает «не задано» (нет строки → браузер «—») от «задано 0».
+    """
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM run_costs "
+            "WHERE typeid = ? AND activity = ? AND location_key = ?",
+            (product_typeid, activity, location_key),
+        ).fetchone()
+    return row is not None
+
+
 def set_run_price(
         product_typeid: int,
         run_price: float,
@@ -729,6 +770,123 @@ def list_run_prices(location_key: str = DEFAULT_LOCATION_KEY) -> List[Dict[str, 
             (location_key,),
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+# ==========================================
+# 7a. Браузер пользовательских записей
+#     (страница Blueprints, Global-tree-plus)
+# ==========================================
+
+def list_blueprint_records_full() -> List[Dict[str, Any]]:
+    """Все пользовательские записи (kind bpc/reaction) с контекстом браузера.
+
+    Строка: параметры записи (me/te/max_runs/bpc_cost/quantity/source),
+    продукт (typeid, имя), группа/категория (SDE-иерархия), параметры рецепта
+    (has_me, time_seconds, product_quantity) и run_price из run_costs
+    (manufacturing для bpc, reaction для reaction). Сортировка: категория →
+    группа → имя. Запись без продуктовой строки в SDE даёт NULL-поля
+    (UI показывает Unknown). kind='bpo' не включается.
+    """
+    kind_case = (
+        "CASE b.kind WHEN 'reaction' THEN 'reaction' "
+        "ELSE 'manufacturing' END"
+    )
+    with get_connection() as conn:
+        rows = conn.execute(f"""
+            SELECT b.bp_typeid, b.kind, b.me, b.te, b.max_runs,
+                   b.source, b.bpc_cost, b.quantity,
+                   p.product_typeid,
+                   i.name_en AS product_name_en,
+                   i.name_ru AS product_name_ru,
+                   g.group_id, g.name AS group_name,
+                   c.category_id, c.name AS category_name,
+                   a.has_me, a.time_seconds,
+                   p.quantity AS product_quantity,
+                   rc.run_price
+            FROM blueprint b
+            LEFT JOIN blueprint_products p
+                   ON p.blueprint_typeid = b.bp_typeid
+                  AND p.activity = {kind_case}
+            LEFT JOIN items i ON i.typeid = p.product_typeid
+            LEFT JOIN item_groups g ON g.group_id = i.group_id
+            LEFT JOIN item_categories c ON c.category_id = g.category_id
+            LEFT JOIN blueprint_activities a
+                   ON a.blueprint_typeid = b.bp_typeid
+                  AND a.activity = {kind_case}
+            LEFT JOIN run_costs rc
+                   ON rc.typeid = p.product_typeid
+                  AND rc.activity = {kind_case}
+                  AND rc.location_key = ?
+            WHERE b.kind IN ('bpc', 'reaction')
+            ORDER BY c.name, g.name,
+                     COALESCE(i.name_ru, i.name_en, ''), b.bp_typeid
+        """, (DEFAULT_LOCATION_KEY,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def find_production_blueprints(product_typeid: int) -> List[Dict[str, Any]]:
+    """Все чертежи, производящие предмет (manufacturing + reaction).
+
+    Для диалога «Добавить BPC» и детекции мультипличности: если строк
+    больше одной, UI обязан показать блок-предупреждения (концепция
+    «1 БПЦ на предмет»). Сортировка: activity, blueprint_typeid.
+    """
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT bp.blueprint_typeid, bp.activity,
+                   bp.quantity AS product_quantity, bp.probability,
+                   a.has_me, a.time_seconds,
+                   i.name_en AS name_en, i.name_ru AS name_ru
+            FROM blueprint_products bp
+            LEFT JOIN blueprint_activities a
+                   ON a.blueprint_typeid = bp.blueprint_typeid
+                  AND a.activity = bp.activity
+            LEFT JOIN items i ON i.typeid = bp.product_typeid
+            WHERE bp.product_typeid = ?
+            ORDER BY bp.activity, bp.blueprint_typeid
+        """, (product_typeid,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def find_record_for_item(product_typeid: int) -> Optional[Dict[str, Any]]:
+    """Существующая пользовательская запись, продукт которой — этот предмет.
+
+    Для enforcement концепции «1 БПЦ на предмет»: если запись есть и
+    пользователь создаёт ещё одну на этот предмет — блокировка с сообщением.
+    """
+    with get_connection() as conn:
+        row = conn.execute("""
+            SELECT b.bp_typeid, b.kind
+            FROM blueprint b
+            JOIN blueprint_products p ON p.blueprint_typeid = b.bp_typeid
+            WHERE p.product_typeid = ? AND b.kind IN ('bpc', 'reaction')
+            ORDER BY b.bp_typeid
+            LIMIT 1
+        """, (product_typeid,)).fetchone()
+    return dict(row) if row else None
+
+
+def find_producible_items(search_text: str, limit: int = 20) -> List[Dict[str, Any]]:
+    """Производимые предметы (manufacturing/reaction) по части названия.
+
+    Для поиска предмета в диалоге «Добавить BPC». При нескольких BP на
+    предмет — несколько строк (по одной на BP); мультипличность в диалоге
+    проверяется через find_production_blueprints.
+    """
+    search = f"%{search_text.lower()}%"
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT DISTINCT i.typeid, i.name_en, i.name_ru,
+                   bp.blueprint_typeid, bp.activity
+            FROM items i
+            JOIN blueprint_products bp ON bp.product_typeid = i.typeid
+            WHERE bp.activity IN ('manufacturing', 'reaction')
+              AND (LOWER(COALESCE(i.name_en, '')) LIKE ?
+                   OR LOWER(COALESCE(i.name_ru, '')) LIKE ?)
+            ORDER BY i.typeid, bp.activity, bp.blueprint_typeid
+            LIMIT ?
+        """, (search, search, limit)).fetchall()
+    return [dict(r) for r in rows]
 
 
 # ==========================================
@@ -1063,12 +1221,15 @@ def get_plan_invention(plan_id: int) -> Optional[Dict[str, Any]]:
 
 
 # ==========================================
-# 11. Пользовательские BPC (совместимость старого API поверх `blueprint`)
-#     Переходный слой: id BPC = bp_typeid (PK таблицы blueprint составной).
-#     будет убран, когда GUI перейдёт на нативный API.
+# 11. Пользовательские BPC: форматирование метки.
+#     Legacy-чтение (create_user_bpc / list_user_bpcs_* /
+#     get_user_bpc_by_label / find_identical_bpc / _bpc_entry_to_legacy)
+#     удалено 16.12.2026 (правка №2: в редакторе убрано комбо BPC,
+#     концепция «1 БПЦ на предмет»). Нативный API: get_blueprint_entry /
+#     upsert_blueprint / find_record_for_item / blueprint_label.
 # ==========================================
 
-def _blueprint_label(row: Dict[str, Any], product_typeid: Optional[int] = None) -> str:
+def blueprint_label(row: Dict[str, Any], product_typeid: Optional[int] = None) -> str:
     """
     Readable name built from the blueprint data (no label column):
         BPC Diium Core Defense Field Extender I (Runs: 40, ME: 10, TE: 20)
@@ -1089,93 +1250,10 @@ def _blueprint_label(row: Dict[str, Any], product_typeid: Optional[int] = None) 
     )
 
 
-def _bpc_entry_to_legacy(row: Dict[str, Any]) -> Dict[str, Any]:
-    """Преобразует строку таблицы `blueprint` в формат старого user_bpc."""
-    return {
-        'id': row['bp_typeid'],
-        'bp_typeid': row['bp_typeid'],
-        'kind': row['kind'],
-        'label': _blueprint_label(row),
-        'max_runs': row['max_runs'],
-        'me_current': row['me'],
-        'te_current': row['te'],
-        'source_type': row['source'] or '',
-        'base_cost': row['base_cost'],
-        'quantity': row['quantity'],
-    }
 
 
-def create_user_bpc(
-        bp_typeid: int,
-        label: Optional[str] = None,
-        me: int = 0,
-        te: int = 0,
-        max_runs: int = 1,
-        is_t2: bool = False,
-        source_type: Optional[str] = None,
-        base_cost: float = 0.0,
-) -> int:
-    """
-    Создаёт/обновляет запись BPC в таблице `blueprint`.
-    Возвращает id BPC (= bp_typeid). Label не хранится - имя формируется
-    из данных чертежа (см. _blueprint_label).
-    Цена копии (base_cost) и эффективность - свойства чертежа; стоимость
-    запуск работы - свойство предмета (run_costs), здесь не хранится.
-    """
-    upsert_blueprint(
-        bp_typeid=bp_typeid,
-        kind="bpc",
-        me=me,
-        te=te,
-        max_runs=max_runs,
-        source=source_type,
-        base_cost=base_cost,
-    )
-    return bp_typeid
 
 
-def list_user_bpcs_for_bp_with_source(bp_typeid: int) -> List[Dict[str, Any]]:
-    """BPC-записи для чертежа в старом формате (для combo в GUI)."""
-    with get_connection() as conn:
-        rows = conn.execute(
-            "SELECT * FROM blueprint WHERE bp_typeid = ? AND kind = 'bpc' ORDER BY bp_typeid",
-            (bp_typeid,),
-        ).fetchall()
-    return [_bpc_entry_to_legacy(dict(r)) for r in rows]
-
-
-def get_user_bpcs_for_bp(bp_typeid: int) -> List[Dict[str, Any]]:
-    with get_connection() as conn:
-        rows = conn.execute(
-            "SELECT * FROM blueprint WHERE bp_typeid = ? AND kind = 'bpc'",
-            (bp_typeid,),
-        ).fetchall()
-    return [dict(r) for r in rows]
-
-
-def list_user_bpcs(kind: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Все пользовательские записи чертежей (по умолчанию только BPC)."""
-    return list_blueprints(kind if kind is not None else "bpc")
-
-
-def get_user_bpc_by_label(bp_typeid: int, label: str) -> Optional[Dict[str, Any]]:
-    """Поиск по сформированной метке (см. _blueprint_label)."""
-    for entry in list_user_bpcs_for_bp_with_source(bp_typeid):
-        if entry['label'] == label:
-            return entry
-    return None
-
-
-def find_identical_bpc(
-        bp_typeid: int,
-        me: int,
-        te: int,
-        max_runs: int,
-        base_cost: float = 0.0,
-) -> Optional[Dict[str, Any]]:
-    """Аналог find_identical_blueprint для kind='bpc'."""
-    row = find_identical_blueprint(bp_typeid, "bpc", me, te, max_runs, base_cost)
-    return row
 
 
 # ==========================================

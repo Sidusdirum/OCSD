@@ -127,7 +127,7 @@ PK (bp_typeid, kind), kind ∈ {bpo, bpc, reaction}:
 | me, te           | эффективность копии                                |
 | max_runs         | ранов, исполняемых за ОДИН полный запуск (job)      |
 | source           | источник (copy/market/...)                         |
-| base_cost        | цена покупки/создания копии                        |
+| bpc_cost        | цена покупки/создания копии BPC (BPC cost)          |
 | quantity         | число копий (будущие параллельные линии; сейчас     |
 |                  | влияет только на bpc_shortage)                     |
 
@@ -159,8 +159,8 @@ PK (bp_typeid, kind), kind ∈ {bpo, bpc, reaction}:
   t1_invention_run_price, t2_manufacturing_run_price,
   datacore_a/b (typeid+qty), decryptor_typeid, t2_bp_typeid, t2_product_typeid.
   ВНИМАНИЕ: конкретный id пользовательского T1 BPC (user_bpcs.id) в схеме НЕ
-  хранится — при загрузке T2-плана T1 BPC подбирается по runs-per-copy (иначе
-  берётся первый доступный). Полное решение — колонка t1_bpc_id (отложено).
+  хранится — при загрузке T2-плана запись T1 BPC резолвится по предмету (концепция
+  «1 БПЦ на предмет»). Полное решение — колонка t1_bpc_id (отложено).
 - invention_skills: t1_bp_typeid → skill_bonus (заполняется вручную).
 - app_settings: одна строка — sales_tax_percent (2.5), broker_fee_percent (3.0),
   structure_me_bonus_t1/upwell/t2/drones (ME-бонусы структур, %),
@@ -361,7 +361,7 @@ profit они НЕ входят — уже включены в BPC cost чере
 costs» в саммари — опционально / Global-tree.
 
 Загрузка сохранённого T2-плана восстанавливает инвент-блок из plan_invention
-(T1 BPC по runs-per-copy, Decryptor, Invention/T2 run price) — см. 6.
+(T1 BPC-запись по предмету, Decryptor, Invention/T2 run price) — см. 6.
 
 #### 4.7.2. Единый источник объёма — derive_plan_volume (PlanVolume)
 
@@ -401,8 +401,8 @@ PlanVolume:
 
     cost_materials = Σ (purchase qty × unit price) по покупаемым узлам
                      (reaction-узлы НЕ покупаются — покупается их сырьё)
-    cost_bpc       = корневой BPC: base_cost × jobs_root
-                     + Σ компонентных BPC: base_cost × jobs_node (шаг 10, аддитивно);
+    cost_bpc       = корневой BPC: bpc_cost × jobs_root
+                     + Σ компонентных BPC: bpc_cost × jobs_node (шаг 10, аддитивно);
                      для T2: expected_cost × attempts (все попытки инвента)
     cost_runs      = run_price(предмет) × run_count           # КОРЕНЬ: линейно по ранам
                    + Σ nodes: run_price(продукт узла) × actual_runs
@@ -418,7 +418,7 @@ PlanVolume:
 
 Модель налогов: sales_tax + broker_fee вычитаются с продажи продукта;
 broker_fee ТАКЖЕ берётся с рыночных закупок (материалы; датакоры/декриптор
-инвента — внутри attempt_cost). Run costs и BPC base_cost — не рыночные
+инвента — внутри attempt_cost). Run costs и BPC bpc_cost — не рыночные
 сделки (контракты/инсталляции), налог не применяется. ProfitReport несёт
 разбивку налогов в ISK (broker_fee_purchase_isk / broker_fee_sales_isk /
 sales_tax_isk) — GUI не пересчитывает налоги сам.
@@ -483,8 +483,10 @@ tests/test_aggregate_reactions.py.
 - Редактор планов (единое окно T1/T2):
   - поиск продукта (QCompleter с принудительным complete());
   - автодетект T2: get_invention_info_for_t2_product по выбранному продукту;
-    в T2-режиме единственное поле «T1 BPC» перечисляет копии T1-чертежа;
-  - выбор/создание BPC (NewBPCDialog); живой пересчёт (QTimer 300 мс);
+    в T2-режиме строка показывает T1 BPC (источник инвента);
+  - строка BPC (1 запись на предмет): кликабельная метка записи →
+    редактирование (BpcDialog), либо «BPC not found» + кликабельный Create;
+    живой пересчёт (QTimer 300 мс);
   - интерактивное дерево (стрелка = стратегия), Save/Delete;
   - T2-блок: Decryptor (combo из таблицы decryptors) + живое превью
     (chance / виртуальный BPC runs/ME/TE / попытки / ожидаемая стоимость);
@@ -493,9 +495,11 @@ tests/test_aggregate_reactions.py.
     производные строки («→ attempts → T2 BPCs → items» в T2;
     «→ items will be produced» в T1).
   - пул-переключатель: чекбокс «Include in pool» в строке с именем плана
-    (поле имени сужено, ширина строки сохранена); при Save → set_plan_active;
+    (поле имени сужено, ширина строки сохранена); новые планы по умолчанию
+    в пуле; имя плана автоподставляется из имени предмета (редактируемо);
+    при Save → set_plan_active;
   - загрузка сохранённого T2-плана восстанавливает инвент-блок из
-    plan_invention: T1 BPC (подбор по runs-per-copy), Decryptor,
+    plan_invention: T1 BPC-запись (резолвится по предмету), Decryptor,
     Invention/T2 run price;
   - смена продукта сбрасывает загруженный план (имя → «New scenario»,
     Delete неактивна, чекбокс снят): Save создаёт НОВЫЙ план, а не
@@ -573,12 +577,14 @@ Main.sqlite — планы / BPC / run_costs / настройки остаютс
 - Стратегия глобальна по typeid (не по пути в дереве).
 - Реакции — узлы manufacturing-деревьев, не рекурсятся вглубь (сырьё —
   листья); реакция-корень BROKEN (устарел, не чиним).
-- cost_bpc аддитивно включает base_cost компонентных BPC (без налога);
+- cost_bpc аддитивно включает bpc_cost компонентных BPC (без налога);
   разбивка attempt_cost инвента — поля в VirtualT2BPC / ProfitReport.
 - Конкретный id T1 BPC в plan_invention не хранится — при загрузке
-  T2-плана подбирается по runs-per-copy (колонка t1_bpc_id отложена).
-- Совместимый слой bpc_management («сценарии») — transitional, удаляется
-  после перехода GUI на нативный API.
+  T2-плана запись резолвится по предмету («1 БПЦ на предмет»; колонка
+  t1_bpc_id отложена).
+- Совместимый слой bpc_management («сценарии») — transitional: legacy-BPC
+  чтение удалено (правка №2: строка записи вместо комбо в редакторе);
+  plan-CRUD compat остаётся до чистки после Global-tree.
 - Формула шанса инвента мультипликативная: base × (1 + skills) × dec_mult
   (живая сверка: 73.1%).
 - Перебор при неполном заполнении джобы (и остаток T1 BPC после floor) —
@@ -589,6 +595,7 @@ Main.sqlite — планы / BPC / run_costs / настройки остаютс
 ## 10. Дорожная карта (фазы)
 
 Полная карта фаз, решения и Known Issues — docs/development.md (§3, §5).
-Кратко: Run-model (завершена) → Data-reform (следующая, 6_Data_reform.md) →
-Global-tree (7_Global_tree.md) + Global-tree-plus (7_Global-tree-plus.md) →
-чистка compat-слоя. Импорт SDE — в будущее; реакции как корень — устарели.
+Кратко: Run-model (завершена) → Data-reform (завершена, 6_Data_reform.md) →
+Global-tree-plus (завершена, 7_Global-tree-plus.md) → **Global-tree
+(следующая, 7_Global_tree.md)** → чистка compat-слоя. Импорт SDE — в
+будущее; реакции как корень — устарели.

@@ -16,7 +16,7 @@ Key changes (job-cost rework):
   (their raw materials are), taxes from app_settings.
 Tax model: sales tax + broker fee apply to the product sale (revenue);
 the broker fee ALSO applies to market purchases (materials) - job costs
-and BPC base_cost are not market transactions and stay tax-free. The
+and BPC bpc_cost are not market transactions and stay tax-free. The
 report carries the tax breakdown (ISK) so the GUI never recomputes taxes.
 
 Volume model — SINGLE SOURCE OF TRUTH:
@@ -227,9 +227,9 @@ def _calc_node_run_costs(tree: List[Dict[str, Any]]) -> float:
 
 def _calc_node_bpc_costs(tree: List[Dict[str, Any]]) -> float:
     """
-    Step 10: sum of component BPC base_cost over produced nodes with own
-    blueprint. base_cost is a copy-acquisition property (tax-free), charged
-    per launch: base_cost * jobs_node. Nodes without the field give 0.
+    Step 10: sum of component BPC bpc_cost over produced nodes with own
+    blueprint. bpc_cost is a copy-acquisition property (tax-free), charged
+    per launch: bpc_cost * jobs_node. Nodes without the field give 0.
     """
     total = 0.0
 
@@ -237,10 +237,10 @@ def _calc_node_bpc_costs(tree: List[Dict[str, Any]]) -> float:
         nonlocal total
         for n in nodes:
             if n.get("produce") and n.get("has_own_bp"):
-                base_cost = n.get("base_cost", 0.0) or 0.0
+                bpc_cost = n.get("bpc_cost", 0.0) or 0.0
                 jobs = n.get("jobs_needed") or 0
-                if base_cost > 0 and jobs:
-                    total += base_cost * jobs
+                if bpc_cost > 0 and jobs:
+                    total += bpc_cost * jobs
             walk(n.get("children", []))
 
     walk(tree)
@@ -445,15 +445,15 @@ def calculate_profit(
     elif eff_bpc_id:
         entry = get_blueprint_entry(eff_bpc_id, 'bpc')
         if entry:
-            base_cost = entry.get('base_cost', 0.0) or 0.0
-            if base_cost > 0:
-                cost_bpc = base_cost * jobs_root
+            bpc_cost = entry.get('bpc_cost', 0.0) or 0.0
+            if bpc_cost > 0:
+                cost_bpc = bpc_cost * jobs_root
                 log.debug(
-                    "report #%s BPC cost: base_cost=%s jobs=%s -> %.2f",
-                    report_id, base_cost, jobs_root, cost_bpc,
+                    "report #%s BPC cost: bpc_cost=%s jobs=%s -> %.2f",
+                    report_id, bpc_cost, jobs_root, cost_bpc,
                 )
 
-    # Step 10: component BPC base_cost (additive, tax-free copy acquisition)
+    # Step 10: component BPC bpc_cost (additive, tax-free copy acquisition)
     cost_bpc += _calc_node_bpc_costs(tree)
 
     # 8. Purchases (materials)

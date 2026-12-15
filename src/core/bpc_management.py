@@ -13,8 +13,8 @@ Contains two layers:
 Volume and cost model:
 - a plan stores ONLY run_count (how many times the BPC is launched fully);
   produced volume is derived: run_count * runs_per_copy * product_quantity;
-- BPC copy params (me, te, max_runs, base_cost) belong to the 'blueprint'
-  entry and are entered once in NewBPCDialog; create_scenario NEVER
+- BPC copy params (me, te, max_runs, bpc_cost) belong to the 'blueprint'
+  entry and are entered once in BpcDialog; create_scenario NEVER
   overwrites an existing copy;
 - job cost is the price of ONE FULL JOB, stored in run_costs
   as an item property (set_run_price);
@@ -93,7 +93,7 @@ def create_scenario(
         linear in run_count;
       - run_price = work cost of ONE run (stored in run_costs as an item
         property);
-      - BPC copy params (me/te/max_runs/base_cost) belong to the blueprint
+      - BPC copy params (me/te/max_runs/bpc_cost) belong to the blueprint
         entry and are never overwritten here (a copy is created only when
         missing).
     """

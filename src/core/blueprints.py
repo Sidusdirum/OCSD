@@ -12,7 +12,7 @@ A thin service layer over db_manager for the GUI:
   is in the production pool", many plans may be active).
 
 Cost model:
-- BPC copy params (me, te, max_runs, base_cost) belong to the blueprint
+- BPC copy params (me, te, max_runs, bpc_cost) belong to the blueprint
   entry;
 - job cost is NOT part of the blueprint copy: it is a property of the
   job producing an item (run_costs table, db_manager
@@ -83,7 +83,7 @@ def create_user_blueprint(
         te: int = 0,
         max_runs: int = 1,
         source: Optional[str] = None,
-        base_cost: float = 0.0,
+        bpc_cost: float = 0.0,
         quantity: int = 1,
 ) -> None:
     """Creates (or updates) a user blueprint entry. Raises ValueError on bad input.
@@ -98,7 +98,7 @@ def create_user_blueprint(
         te=te,
         max_runs=max_runs,
         source=source,
-        base_cost=base_cost,
+        bpc_cost=bpc_cost,
         quantity=quantity,
     )
 

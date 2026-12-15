@@ -5,13 +5,15 @@ from PySide6.QtWidgets import (
     QCheckBox
 )
 from PySide6.QtCore import Qt, QStringListModel, QTimer, QModelIndex, Signal
-from PySide6.QtGui import QDoubleValidator, QIntValidator
+from PySide6.QtGui import QCursor, QDoubleValidator, QIntValidator
 
-from src.gui.dialogs.new_bpc import NewBPCDialog
+from src.gui.dialogs.new_bpc import BpcDialog
 from src.gui.models.tree_model import ProductionTreeModel
 from src.db.db_manager import (
     find_manufacturable_products,
-    list_user_bpcs_for_bp_with_source,
+    find_record_for_item,
+    get_blueprint_entry,
+    blueprint_label,
     get_blueprint_row,
     get_item_name,
     get_run_price,
@@ -125,6 +127,7 @@ class ScenarioEditorPage(QWidget):
         # so the name field no longer stretches - the header width is kept.
         self.input_scenario_name.setFixedWidth(280)
         self.chk_pool = QCheckBox("Include in pool")
+        self.chk_pool.setChecked(True)  # новые планы по умолчанию в пуле
         self.chk_pool.setToolTip(
             "Include this plan in the Overview production pool (is_active)."
         )
@@ -154,11 +157,24 @@ class ScenarioEditorPage(QWidget):
         self.input_produce.setPlaceholderText("Type at least 2 letters, e.g. Gila")
         form_layout.addWidget(self.input_produce, 0, 1, 1, 3)
 
-        # Single BPC field: T2 products list T1 BPCs here (invention source)
+        # Single BPC row (1 BPC per item): record label (clickable → edit)
+        # or "BPC not found" + clickable "Create". T2: T1 BPC (invention
+        # source) lives here.
         self.lbl_bpc_field = QLabel("BPC:")
         form_layout.addWidget(self.lbl_bpc_field, 1, 0)
-        self.combo_bpc = QComboBox()
-        form_layout.addWidget(self.combo_bpc, 1, 1, 1, 3)
+        self.lbl_bpc_value = QLabel("—")
+        self.lbl_bpc_value.setProperty("class", "ScenarioLink")
+        self.lbl_bpc_value.setCursor(QCursor(Qt.PointingHandCursor))
+        self.lbl_bpc_value.mousePressEvent = (
+            lambda event: self._on_bpc_value_clicked())
+        form_layout.addWidget(self.lbl_bpc_value, 1, 1)
+        self.lbl_bpc_create = QLabel("Create")
+        self.lbl_bpc_create.setProperty("class", "ScenarioLink")
+        self.lbl_bpc_create.setCursor(QCursor(Qt.PointingHandCursor))
+        self.lbl_bpc_create.setVisible(False)
+        self.lbl_bpc_create.mousePressEvent = (
+            lambda event: self._on_bpc_create_clicked())
+        form_layout.addWidget(self.lbl_bpc_create, 1, 2)
 
         # Structure ME bonus (plan property): percent resolved from settings
         form_layout.addWidget(QLabel("Structure ME bonus:"), 2, 0)
@@ -172,10 +188,6 @@ class ScenarioEditorPage(QWidget):
         self.combo_struct_bonus.currentIndexChanged.connect(
             self._trigger_realtime_update)
         form_layout.addWidget(self.combo_struct_bonus, 2, 1, 1, 3)
-
-        self.lbl_bpc_hint = QLabel("Select BPC or create new")
-        self.lbl_bpc_hint.setProperty("class", "HintText")
-        form_layout.addWidget(self.lbl_bpc_hint, 3, 1, 1, 3)
 
         # Row: Runs (input) + derived items hint
         self.lbl_run_count = QLabel("Runs:")
@@ -297,7 +309,6 @@ class ScenarioEditorPage(QWidget):
         main_layout.addWidget(self.lbl_tree_placeholder, stretch=1)
 
         # 5. Signals
-        self.combo_bpc.currentIndexChanged.connect(self._on_bpc_changed)
         self.input_produce.textEdited.connect(self._on_produce_text_edited)
 
         self.tree_view.expanded.connect(self._on_tree_expanded)
@@ -348,29 +359,8 @@ class ScenarioEditorPage(QWidget):
     # T2 BPCs × virtual runs × product_quantity.
 
     def _current_t1_bp_typeid(self):
-        """T1 BPC selected in the single BPC combo (T2 mode), or None."""
-        data = self.combo_bpc.currentData()
-        return data['bp_typeid'] if isinstance(data, dict) else None
-
-    def _select_t1_bpc(self, t1_runs=None):
-        """Selects a T1 BPC in the combo when loading a saved T2 plan:
-        best match by runs-per-copy, otherwise the first available T1 BPC.
-        Falls back to the placeholder if there are no T1 BPCs."""
-        target = None
-        fallback = None
-        for i in range(self.combo_bpc.count()):
-            data = self.combo_bpc.itemData(i)
-            if not isinstance(data, dict):
-                continue
-            if fallback is None:
-                fallback = i
-            if t1_runs is not None and int(data.get('max_runs', 0) or 0) == int(t1_runs):
-                target = i
-                break
-        if target is None:
-            target = fallback
-        self.combo_bpc.setCurrentIndex(target if target is not None else 0)
-
+        """T1 BPC record bp_typeid (T2 mode), or None."""
+        return self._bpc_data.get('bp_typeid') if self._bpc_data else None
 
     def _parse_inv_run_price(self) -> float:
         try:
@@ -416,7 +406,7 @@ class ScenarioEditorPage(QWidget):
         return derive_plan_volume(
             run_count=run_count, product_quantity=pq,
             bpc_max_runs=int(self._bpc_data.get('max_runs', 1) or 1),
-            bpc_me=int(self._bpc_data.get('me_current', 0) or 0))
+            bpc_me=int(self._bpc_data.get('me', 0) or 0))
 
     def _invention_numbers(self):
         """{attempts, chance, t2_bpcs, virtual} or None (not computable)."""
@@ -723,8 +713,9 @@ class ScenarioEditorPage(QWidget):
         self.current_user_bpc_id = None
         self._invention = None
         self._tree_sig = None
-        self.input_scenario_name.setText("New scenario")
-        self.chk_pool.setChecked(False)
+        # имя плана автоподставляется из имени предмета (поле редактируемо)
+        self.input_scenario_name.setText(display_name)
+        self.chk_pool.setChecked(True)
         self.btn_delete.setEnabled(False)
 
         _debug(f"product selected: id={self.current_product_id} bp={self.current_bp_typeid}")
@@ -733,10 +724,10 @@ class ScenarioEditorPage(QWidget):
         self.input_cost.setText(f"{get_run_price(self.current_product_id):.2f}")
 
         self._detect_invention()
-        self._load_bpcs_for_product()
+        self._refresh_bpc_row()
 
     # ==========================================
-    # BPC combo
+    # BPC row (1 BPC per item)
     # ==========================================
 
     def _apply_bpc_fields(self, bpc: dict | None):
@@ -745,112 +736,93 @@ class ScenarioEditorPage(QWidget):
         self._update_derived_info()
         self._refresh_invention_info()
 
-    def _load_bpcs_for_product(self):
-        """Loads the BPC combo. In T2 mode this lists T1 BPCs (invention
-        source); otherwise BPCs of the product's own blueprint."""
-        if not self.current_bp_typeid:
-            return
-        try:
-            source_bp = (
-                self._invention['t1_bp_typeid'] if self._invention
-                else self.current_bp_typeid
-            )
-            self.combo_bpc.blockSignals(True)
-            self.combo_bpc.clear()
-            self.combo_bpc.addItem("Select BPC...", userData=None)
+    def _refresh_bpc_row(self):
+        """Resolves the single BPC record for the product (1 BPC per item).
 
-            bpcs = list_user_bpcs_for_bp_with_source(source_bp)
-            for b in bpcs:
-                source = b.get('source_type', 'copy')
-                cost = b.get('base_cost', 0)
-                label = f"{b['label']} ({source}, {cost:,.0f} ISK)"
-                self.combo_bpc.addItem(label, userData=b)
+        In T2 mode this is the T1 BPC (invention source); otherwise the
+        product's own BPC. Updates the row, current_user_bpc_id and derived
+        labels. No record → "BPC not found" + Create; economy/tree hidden
+        until a BPC exists.
+        """
+        self._bpc_data = {}
+        self.current_user_bpc_id = None
 
-            self.combo_bpc.addItem("-- Create new BPC --", userData="__new__")
-            self.combo_bpc.setCurrentIndex(0)
-            self.combo_bpc.blockSignals(False)
+        product_tid = None
+        if self._invention:
+            t1_bp = self._invention['t1_bp_typeid']
+            sde = get_blueprint_row(t1_bp)
+            product_tid = sde['product_typeid'] if sde else None
+        elif self.current_product_id:
+            product_tid = self.current_product_id
 
-            _debug(f"BPCs loaded for bp={source_bp}: {len(bpcs)} "
-                   f"({'T1/invention' if self._invention else 'own'})")
+        record = find_record_for_item(product_tid) if product_tid else None
+        if record is not None:
+            entry = get_blueprint_entry(record['bp_typeid'], record['kind'])
+            if entry is not None:
+                self._bpc_data = entry
+                self.current_user_bpc_id = entry['bp_typeid']
 
-            if bpcs:
-                self.lbl_bpc_hint.setText(
-                    f"Found {len(bpcs)} T1 BPC(s) for invention."
-                    if self._invention else
-                    f"Found {len(bpcs)} BPC(s). Select one."
-                )
-            else:
-                self.lbl_bpc_hint.setText("No BPCs found. Create new?")
+        self._update_bpc_row_ui()
+        self._apply_bpc_fields(self._bpc_data or None)
 
-            self._apply_bpc_fields(None)
-        except Exception as exc:
-            self.combo_bpc.blockSignals(False)
-            _debug(f"ERROR in _load_bpcs_for_product: {exc!r}")
-
-    def _on_bpc_changed(self, index: int):
-        if index < 0:
-            return
-        data = self.combo_bpc.currentData()
-
-        if data is None:  # "Select BPC..."
-            self.lbl_bpc_hint.setText(
-                "Select T1 BPC for invention" if self._invention
-                else "Select BPC or create new"
-            )
-            self.current_user_bpc_id = None
-            self._apply_bpc_fields(None)
+        if self._bpc_data:
+            self._rebuild_visual_tree()
+            self._calculate_and_show_economy(update_tree=False)
+        else:
             self.economy_widget.setVisible(False)
             self.tree_view.setVisible(False)
             self.lbl_tree_placeholder.setVisible(True)
-            return
 
-        if data == "__new__":
-            if self._invention:
-                # New T1 BPC (invention source)
-                t1_bp = self._invention['t1_bp_typeid']
-                t1_sde = get_blueprint_row(t1_bp)
-                t1_name = get_item_name(t1_sde['product_typeid']) if t1_sde else ""
-                dialog = NewBPCDialog(t1_name, t1_bp, self)
-                if dialog.exec():
-                    self._load_bpcs_for_product()
-                    self.lbl_bpc_hint.setText("T1 BPC saved. Select it in the list.")
-                else:
-                    self.combo_bpc.blockSignals(True)
-                    self.combo_bpc.setCurrentIndex(0)
-                    self.combo_bpc.blockSignals(False)
-                    self.lbl_bpc_hint.setText("BPC creation cancelled")
-                self._trigger_realtime_update()
-                return
-            if not self.current_bp_typeid:
-                self.lbl_bpc_hint.setText("Select a product first!")
-                return
-            product_name = self.input_produce.text().strip()
-            dialog = NewBPCDialog(product_name, self.current_bp_typeid, self)
-
-            if dialog.exec():
-                created_id = dialog.result_bpc_id
-                self._load_bpcs_for_product()
-                for i in range(self.combo_bpc.count()):
-                    item_data = self.combo_bpc.itemData(i)
-                    if isinstance(item_data, dict) and item_data['id'] == created_id:
-                        self.combo_bpc.setCurrentIndex(i)
-                        break
-                self.lbl_bpc_hint.setText("BPC saved/selected")
-            else:
-                self.combo_bpc.blockSignals(True)
-                self.combo_bpc.setCurrentIndex(0)
-                self.combo_bpc.blockSignals(False)
-                self.lbl_bpc_hint.setText("BPC creation cancelled")
-        elif isinstance(data, dict):
-            self.current_user_bpc_id = data['id']
-            self._apply_bpc_fields(data)
-            self.lbl_bpc_hint.setText(
-                "T1 BPC selected (invention source)" if self._invention
-                else "Existing BPC selected"
+    def _update_bpc_row_ui(self):
+        """Renders the BPC row: record label (clickable) or not-found+Create."""
+        has_product = bool(self._invention or self.current_bp_typeid)
+        if self._bpc_data:
+            source = self._bpc_data.get('source') or 'copy'
+            cost = self._bpc_data.get('bpc_cost') or 0
+            self.lbl_bpc_value.setText(
+                f"{blueprint_label(self._bpc_data)} "
+                f"({source}, {cost:,.0f} ISK)"
             )
-            _debug(f"BPC selected: {data.get('label')}")
-            self._rebuild_visual_tree()
-            self._calculate_and_show_economy(update_tree=False)
+            self.lbl_bpc_create.setVisible(False)
+        else:
+            self.lbl_bpc_value.setText("BPC not found")
+            self.lbl_bpc_create.setVisible(has_product)
+
+    def _on_bpc_value_clicked(self):
+        """Click on the BPC label → edit dialog (1 BPC per item)."""
+        if not self._bpc_data:
+            return
+        try:
+            dialog = BpcDialog(
+                self, mode="edit",
+                bp_typeid=self._bpc_data['bp_typeid'],
+                kind=self._bpc_data['kind'])
+            if dialog.exec():
+                self._refresh_bpc_row()
+        except Exception as exc:
+            _debug(f"ERROR in _on_bpc_value_clicked: {exc!r}")
+
+    def _on_bpc_create_clicked(self):
+        """Click on 'Create' → create dialog preselected with the product."""
+        bp_typeid = (
+            self._invention['t1_bp_typeid'] if self._invention
+            else self.current_bp_typeid
+        )
+        if not bp_typeid:
+            return
+        try:
+            if self._invention:
+                t1_sde = get_blueprint_row(bp_typeid)
+                product_name = (
+                    get_item_name(t1_sde['product_typeid']) if t1_sde else "")
+            else:
+                product_name = self.input_produce.text().strip()
+            dialog = BpcDialog(self, mode="create", bp_typeid=bp_typeid,
+                               product_name=product_name)
+            if dialog.exec():
+                self._refresh_bpc_row()
+        except Exception as exc:
+            _debug(f"ERROR in _on_bpc_create_clicked: {exc!r}")
 
     # ==========================================
     # Tree & strategy
@@ -1027,8 +999,8 @@ class ScenarioEditorPage(QWidget):
         if not bpc:
             QMessageBox.warning(
                 self, "Error",
-                "Select T1 BPC in the list." if self._invention
-                else "Select a BPC from the list."
+                "Create a T1 BPC first." if self._invention
+                else "Create a BPC first."
             )
             return
 
@@ -1048,7 +1020,7 @@ class ScenarioEditorPage(QWidget):
                 t1_bp = self._current_t1_bp_typeid()
                 if t1_bp is None:
                     QMessageBox.warning(
-                        self, "Error", "Select a T1 BPC first."
+                        self, "Error", "Create a T1 BPC first."
                     )
                     return
 
@@ -1125,7 +1097,7 @@ class ScenarioEditorPage(QWidget):
                     bp_typeid=self.current_bp_typeid,
                     label=label,
                     run_count=run_count,
-                    user_bpc_id=bpc['id'],
+                    user_bpc_id=bpc['bp_typeid'],
                     run_price=run_price,
                 )
                 update_production_plan(
@@ -1203,10 +1175,13 @@ class ScenarioEditorPage(QWidget):
             self._tree_sig = None
             self.input_scenario_name.setText("New scenario")
             self.input_scenario_name.setReadOnly(False)
-            self.chk_pool.setChecked(False)
+            self.chk_pool.setChecked(True)  # новый план по умолчанию в пуле
             self.btn_delete.setEnabled(False)
             self.input_produce.clear()
-            self.combo_bpc.clear()
+            self.current_product_id = None
+            self.current_bp_typeid = None
+            self.current_user_bpc_id = None
+            self._update_bpc_row_ui()
             self.combo_decryptor.clear()
             self.wid_invention.setVisible(False)
             self.lbl_bpc_field.setText("BPC:")
@@ -1214,7 +1189,6 @@ class ScenarioEditorPage(QWidget):
             self.lbl_run_price.setText("Run price:")
             self.lbl_inv_run_price.setVisible(False)
             self.input_inv_run_price.setVisible(False)
-            self.lbl_bpc_hint.setText("Select BPC or create new")
             self.input_run_count.setText("1")
             self.input_cost.setText("0.00")
             self._update_form_labels()
@@ -1296,7 +1270,7 @@ class ScenarioEditorPage(QWidget):
                 scenario_id=self.current_scenario_id,
                 price_mode="default",
                 run_price=cost,   # live override for the ROOT job cost
-                user_bpc_id=None if self._invention else self._bpc_data.get('id'),
+                user_bpc_id=None if self._invention else self._bpc_data.get('bp_typeid'),
                 bpc_max_runs=runs_per_copy,
                 is_invention_scenario=bool(self._invention),
                 root_product_quantity=self._product_quantity(),
@@ -1438,7 +1412,6 @@ class ScenarioEditorPage(QWidget):
             self.input_cost.setText(f"{scenario['run_price']:.2f}")
 
             self._detect_invention()
-            self._load_bpcs_for_product()
 
             if self._invention:
                 # Restore the invention block saved in plan_invention.
@@ -1458,14 +1431,10 @@ class ScenarioEditorPage(QWidget):
                     self.input_cost.setText(
                         f"{inv.get('t2_manufacturing_run_price', 0.0):.2f}"
                     )
-                    # 3) T1 BPC (match by runs-per-copy, else first available)
-                    self._select_t1_bpc(inv.get('t1_bpc_runs'))
-            elif scenario['user_bpc_id']:
-                for i in range(self.combo_bpc.count()):
-                    data = self.combo_bpc.itemData(i)
-                    if isinstance(data, dict) and data['id'] == scenario['user_bpc_id']:
-                        self.combo_bpc.setCurrentIndex(i)
-                        break
+
+            # The BPC row resolves the single record for the item
+            # (1 BPC per item — no selection by runs-per-copy needed).
+            self._refresh_bpc_row()
 
         self._update_derived_info()
         self._rebuild_visual_tree()

@@ -58,7 +58,7 @@ def init_main_schema() -> None:
             te INTEGER NOT NULL DEFAULT 0,
             max_runs INTEGER NOT NULL DEFAULT 1 CHECK (max_runs >= 1),
             source TEXT,
-            base_cost REAL NOT NULL DEFAULT 0,
+            bpc_cost REAL NOT NULL DEFAULT 0,
             quantity INTEGER NOT NULL DEFAULT 1 CHECK (quantity >= 1),
             PRIMARY KEY (bp_typeid, kind)
         )

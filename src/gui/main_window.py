@@ -6,6 +6,7 @@ from PySide6.QtCore import Qt
 from src.gui.pages.overview import OverviewPage
 from src.gui.pages.scenario_editor import ScenarioEditorPage
 from src.gui.pages.settings_page import SettingsPage
+from src.gui.pages.blueprints_page import BlueprintsPage
 from src.gui.window_chrome import enable_dark_title_bar
 from src.gui.debug_console import DebugConsole, install_debug_logging, setup_core_logging
 
@@ -127,6 +128,7 @@ class MainWindow(QMainWindow):
         self.page_overview = OverviewPage()
         self.page_editor = ScenarioEditorPage()
         self.page_settings = SettingsPage()
+        self.page_blueprints = BlueprintsPage()
 
         # Связываем Овервью с Редактором
         self.page_overview.scenario_selected.connect(self._open_scenario_editor)
@@ -135,6 +137,7 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self.page_overview)
         self.stack.addWidget(self.page_editor)
         self.stack.addWidget(self.page_settings)
+        self.stack.addWidget(self.page_blueprints)
 
         body_layout.addWidget(self.stack)
         root_layout.addWidget(body_widget)
@@ -150,6 +153,7 @@ class MainWindow(QMainWindow):
         self.btn_overview.clicked.connect(lambda: self._switch_page(0, "Industry | Overview"))
         self.btn_scenarios.clicked.connect(lambda: self._switch_page(1, "Industry | Scenarios | New"))
         self.btn_settings.clicked.connect(lambda: self._switch_page(2, "Settings"))
+        self.btn_blueprints.clicked.connect(lambda: self._switch_page(3, "Industry | Blueprints"))
 
         self._switch_page(1, "Industry | Scenarios | New")
         self.btn_scenarios.setChecked(True)
@@ -168,12 +172,16 @@ class MainWindow(QMainWindow):
             self.btn_scenarios.setChecked(True)
         elif index == 2:
             self.btn_settings.setChecked(True)
+        elif index == 3:
+            self.btn_blueprints.setChecked(True)
 
         if index == 0:
             self.btn_overview.setChecked(True)
             self.page_overview.refresh_data()  # <-- Обновляем при переходе
         elif index == 2:
             self.page_settings.refresh()  # reload settings values on switch
+        elif index == 3:
+            self.page_blueprints.refresh()  # reload BPC records on switch
 
     def _open_scenario_editor(self, scenario_id: int):
         """Переключается на редактор и загружает выбранный сценарий."""

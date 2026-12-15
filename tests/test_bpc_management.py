@@ -3,7 +3,7 @@
 Volume model under test:
 - the plan stores ONLY run_count (full BPC launches); volume is derived
   (run_count * runs_per_copy * product_quantity);
-- BPC copy params (me/te/max_runs/base_cost) belong to the blueprint entry;
+- BPC copy params (me/te/max_runs/bpc_cost) belong to the blueprint entry;
   create_scenario NEVER overwrites an existing copy;
 - job cost is the price of ONE FULL JOB: stored via set_run_price
   (run_costs), an item property;
@@ -47,7 +47,7 @@ def test_create_scenario_keeps_existing_bpc_params(db):
     """Existing BPC copy is never modified by create_scenario;
     job cost goes to run_costs (item property)."""
     _seed_sde(db)
-    dbm.upsert_blueprint(777, "bpc", me=5, max_runs=10, base_cost=123.0)
+    dbm.upsert_blueprint(777, "bpc", me=5, max_runs=10, bpc_cost=123.0)
 
     sid = create_scenario(
         bp_typeid=777, label="Gila", run_count=2,
@@ -58,7 +58,7 @@ def test_create_scenario_keeps_existing_bpc_params(db):
     entry = dbm.get_blueprint_entry(777, "bpc")
     assert entry['me'] == 5
     assert entry['max_runs'] == 10
-    assert entry['base_cost'] == pytest.approx(123.0)
+    assert entry['bpc_cost'] == pytest.approx(123.0)
 
     # job cost stored as item property
     assert dbm.get_run_price(888) == pytest.approx(1500.0)
@@ -89,7 +89,7 @@ def test_create_scenario_creates_missing_copy_with_defaults(db):
     assert entry is not None
     assert entry['max_runs'] == 1          # default
     assert entry['me'] == 0
-    assert entry['base_cost'] == 0.0
+    assert entry['bpc_cost'] == 0.0
     assert dbm.get_run_price(888) == pytest.approx(50.0)
     assert get_scenario_by_id(sid)['bp_typeid'] == 777
 

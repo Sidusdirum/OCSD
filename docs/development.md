@@ -16,7 +16,7 @@
   plan_strategy / plan_invention / run_costs / app_settings.
 - **Фаза 5 Run-model — завершена** (код + тесты + живая верификация):
   деньги линейны по ранам (cost = run_count × run_price per-activity);
-  шаг 9 (разбивка attempt_cost) и шаг 10 (base_cost компонентов) сделаны;
+  шаг 9 (разбивка attempt_cost) и шаг 10 (bpc_cost компонентов) сделаны;
   поле runs_per_job в UI убрано (backend инертен, дефолт max_runs);
   reaction run cost — activity='reaction', за ран.
 - Принято на живых данных: настройки (налоги, ME-бонусы структур,
@@ -31,7 +31,13 @@
   три БД (Main/SDE/Market), get_connection через ATTACH (SDE read-only по
   URI mode=ro), setup-скрипты разделены, fail-fast при отсутствии файлов
   БД, тест-инфраструктура на общей фикстуре (conftest) + ATTACH-хелпер.
-- Тесты: 152 passed + 1 skip (ESI-интеграционный, скипается без secrets).
+- **Global-tree-plus — ЗАВЕРШЕНА (16.12.2026)**: слой запросов браузера,
+  страница Blueprints, BpcDialog (create/edit/поиск, нативный API,
+  «BPC cost» + source-вывод), переименование base_cost → bpc_cost, комбо
+  BPC в редакторе → строка записи, legacy-BPC read API удалён; финальные
+  правки: имя плана автоподставляется из имени предмета (редактируемо),
+  «Include in pool» по умолчанию включён. Живая верификация пройдена.
+- Тесты: 167 passed + 1 skip (ESI-интеграционный, скипается без secrets).
 - Следующая фаза: **Global-tree** (детали — `7_Global_tree.md`).
 
 ## 2. Как работаем (процесс)
@@ -72,11 +78,13 @@ T2-компонентов через иерархию items→groups→categorie
 глобальный неттинг (вариант A) с впитыванием пулинга реакций; слои
 компонентов (реакции / рефайн / топливо).
 
-### Global-tree-plus → `7_Global-tree-plus.md`
-UI цен ранов и МЕ компонентов/реакций. Бэкенд готов на 100% — задача
-чисто аддитивная (окна пишут в run_costs + blueprint, схему и core не
-трогаем). Может быть отдельной маленькой фазой «Component/Reaction
-pricing UI», идёт вбок от Data-reform (порядок гибкий).
+### Global-tree-plus — ЗАВЕРШЕНА (16.12.2026) → `7_Global-tree-plus.md`
+UI цен ранов и МЕ компонентов/реакций: страница Blueprints (браузер
+записей bpc/reaction по категориям/группам), BpcDialog (create/edit,
+нативный API), «BPC cost» + source-вывод; переименование base_cost →
+bpc_cost; строка BPC в редакторе вместо комбо, legacy-BPC read API
+удалён. Plan-CRUD compat (bpc_management) остаётся до чистки после
+Global-tree.
 
 ### После Global-tree
 - Чистка: удалить compat-слой bpc_management, legacy set_active_plan,
@@ -111,7 +119,7 @@ pricing UI», идёт вбок от Data-reform (порядок гибкий).
    параметр skill_bonus (live-calc) имеет приоритет.
 5. Налоги глобальны (app_settings): broker fee — на всё рыночное
    (материалы; датакоры/декриптор инвента внутри attempt_cost) и с
-   продажи; джобы и BPC base_cost — не рыночные сделки, налог не
+   продажи; джобы и BPC bpc_cost — не рыночные сделки, налог не
    применяется. Разбивка налогов в ISK — в ProfitReport; GUI не
    пересчитывает. Расхождение с игрой — округление отображаемых
    процентов, принято как незначительное.
@@ -130,7 +138,7 @@ pricing UI», идёт вбок от Data-reform (порядок гибкий).
     инвенте) остаётся «в никуда» — консервативно осознанно; сквозной
     неттинг/surplus-склад — Global-tree.
 12. Одна версия BPC/BPO/reaction на (bp_typeid, kind); параметры копии
-    (me, te, max_runs, base_cost) — свойства записи blueprint, код планов
+    (me, te, max_runs, bpc_cost) — свойства записи blueprint, код планов
     их не перезаписывает.
 
 ## 5. Known Issues / грабли (важно!)
@@ -147,7 +155,7 @@ pricing UI», идёт вбок от Data-reform (порядок гибкий).
 5. Commit в get_connection: пишущие операции коммитятся в
    контекст-менеджере.
 6. upsert_blueprint затирает необязательные поля дефолтами — передавать
-   optional параметры явно (баг со стиранием base_cost исправлен).
+   optional параметры явно (баг со стиранием bpc_cost исправлен).
 7. Сообщения ошибок core — English (тесты ловят "chance" в invention_error).
 8. Деньги линейны по РАНам (run_price), а не по ёмкости запусков; МЕ-
    округление — per-launch (ceil на запуск), не per-run.
@@ -176,6 +184,22 @@ pricing UI», идёт вбок от Data-reform (порядок гибкий).
     главное соединение открыто с `uri=True`; иначе SQLite трактует URI как
     литеральный путь (и создаёт мусорный файл). Отсутствующий файл БД →
     FileNotFoundError с подсказкой setup-скрипта (fail fast в get_connection).
+17. ПЕРЕИМЕНОВАНИЕ base_cost → bpc_cost (15.12.2026): столбец blueprint —
+    цена acquisition копии BPC («BPC cost»), а не «base cost»; старое имя
+    давало путаницу и привело к потере поля в диалоге BPC. Переименовано
+    везде: схема, код, legacy compat-ключ, тесты, доки. Поле выставляется
+    в диалоге («BPC cost», дефолт 0, у реакций скрыто); source-вывод:
+    > 0 → 'market', иначе 'copy'.
+18. ПРАВКА №2 (16.12.2026): комбо BPC в редакторе УБРАНО — концепция
+    «1 БПЦ на предмет»: строка записи (кликабельная метка → редактирование
+    BpcDialog, либо «BPC not found» + кликабельный Create); T1 BPC инвента
+    резолвится по предмету (подбор по runs-per-copy и _select_t1_bpc
+    удалены). Legacy-BPC read API удалён (create_user_bpc /
+    list_user_bpcs_for_bp_with_source / get_user_bpcs_for_bp / list_user_bpcs /
+    get_user_bpc_by_label / find_identical_bpc / _bpc_entry_to_legacy);
+    _blueprint_label → публичный blueprint_label. Plan-CRUD compat
+    (bpc_management: create_scenario / get_scenario_by_id / strategy /
+    delete_plan) остаётся до чистки после Global-tree.
 
 ## 6. Тесты
 

@@ -107,13 +107,13 @@ def test_profit_from_plan(db):
         label="Тест", product_typeid=888, run_count=60,
         blueprint_bp_typeid=777, blueprint_kind="bpc", activity="manufacturing",
     )
-    dbm.upsert_blueprint(777, "bpc", me=0, max_runs=20, base_cost=5000.0)
+    dbm.upsert_blueprint(777, "bpc", me=0, max_runs=20, bpc_cost=5000.0)
 
     report = calculate_profit(tree=[], total_product_qty=60,
                               product_typeid=888, scenario_id=plan_id)
     # run_count=60 runs / runs_per_job=20 -> 3 jobs; actual_runs=60; money = 5 * 60
     assert report.cost_runs == pytest.approx(5.0 * 60)
-    # BPC: base_cost * jobs = 5000 * 3
+    # BPC: bpc_cost * jobs = 5000 * 3
     assert report.cost_bpc == pytest.approx(15000.0)
 
 def test_profit_money_linear_in_runs_not_capacity(db):
@@ -393,12 +393,12 @@ def test_profit_invention_error_handled(db):
 # ==========================================
 
 def test_calc_node_bpc_costs_step10():
-    """Step 10: component BPC base_cost summed per launch (tax-free)."""
+    """Step 10: component BPC bpc_cost summed per launch (tax-free)."""
     from src.core.profit import _calc_node_bpc_costs
     tree = [
-        {"produce": True, "has_own_bp": True, "base_cost": 1000.0,
+        {"produce": True, "has_own_bp": True, "bpc_cost": 1000.0,
          "jobs_needed": 4, "children": []},
-        {"produce": True, "has_own_bp": True, "base_cost": 500.0,
+        {"produce": True, "has_own_bp": True, "bpc_cost": 500.0,
          "jobs_needed": 2, "children": []},
         {"produce": False, "has_own_bp": False, "children": []},
     ]

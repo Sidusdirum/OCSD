@@ -29,7 +29,7 @@ def _seed_sde(db):
 
 def test_list_user_blueprints_with_details(db):
     _seed_sde(db)
-    bpsm.create_user_blueprint(777, "bpc", me=5, max_runs=10, base_cost=1000.0)
+    bpsm.create_user_blueprint(777, "bpc", me=5, max_runs=10, bpc_cost=1000.0)
     bpsm.create_user_blueprint(888, "bpo")  # нет SDE-строки для 888 как BP
 
     rows = bpsm.list_user_blueprints()
@@ -53,14 +53,14 @@ def test_create_update_delete_cycle(db):
     entry = bpsm.get_user_blueprint(1234, "bpc")
     assert entry is not None and entry['me'] == 1
 
-    assert bpsm.update_user_blueprint(1234, "bpc", me=3, base_cost=50.0) is True
+    assert bpsm.update_user_blueprint(1234, "bpc", me=3, bpc_cost=50.0) is True
     assert bpsm.get_user_blueprint(1234, "bpc")['me'] == 3
 
     # недопустимое поле: обновление не выполняется (ничего не изменено)
     assert bpsm.update_user_blueprint(1234, "bpc", bad_field=1) is False
     entry_after = bpsm.get_user_blueprint(1234, "bpc")
     assert entry_after['me'] == 3            # данные не тронуты
-    assert entry_after['base_cost'] == 50.0  # предыдущее обновление сохранилось,
+    assert entry_after['bpc_cost'] == 50.0  # предыдущее обновление сохранилось,
     # bad_field не просочился
 
     assert bpsm.delete_user_blueprint(1234, "bpc") is True

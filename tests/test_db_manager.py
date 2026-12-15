@@ -51,20 +51,20 @@ def test_app_settings_default(db):
     assert dbm.get_app_settings()["sales_tax_percent"] == 3.0
 
 def test_blueprint_upsert_and_find(db):
-    dbm.upsert_blueprint(1234, "bpc", me=4, te=5, max_runs=10, base_cost=100.0)
+    dbm.upsert_blueprint(1234, "bpc", me=4, te=5, max_runs=10, bpc_cost=100.0)
     entry = dbm.get_blueprint_entry(1234, "bpc")
     assert entry is not None
     assert entry["me"] == 4 and entry["max_runs"] == 10
 
     # upsert обновляет ту же строку
-    dbm.upsert_blueprint(1234, "bpc", me=10, te=5, max_runs=10, base_cost=100.0)
+    dbm.upsert_blueprint(1234, "bpc", me=10, te=5, max_runs=10, bpc_cost=100.0)
     assert dbm.get_blueprint_entry(1234, "bpc")["me"] == 10
     assert len(dbm.list_blueprints()) == 1
 
     # идентичный поиск
-    found = dbm.find_identical_blueprint(1234, "bpc", me=10, te=5, max_runs=10, base_cost=100.0)
+    found = dbm.find_identical_blueprint(1234, "bpc", me=10, te=5, max_runs=10, bpc_cost=100.0)
     assert found is not None
-    assert dbm.find_identical_blueprint(1234, "bpc", me=9, te=5, max_runs=10, base_cost=100.0) is None
+    assert dbm.find_identical_blueprint(1234, "bpc", me=9, te=5, max_runs=10, bpc_cost=100.0) is None
 
     # другой kind — отдельная запись
     dbm.upsert_blueprint(1234, "bpo")
@@ -101,7 +101,7 @@ def _make_minimal_sde(db):
 
 def test_effective_blueprint(db):
     _make_minimal_sde(db)
-    dbm.upsert_blueprint(777, "bpc", me=5, te=2, max_runs=20, base_cost=50.0)
+    dbm.upsert_blueprint(777, "bpc", me=5, te=2, max_runs=20, bpc_cost=50.0)
 
     eff = dbm.get_effective_blueprint(777, "bpc", "manufacturing")
     assert eff is not None
@@ -161,61 +161,6 @@ def test_plan_validation(db):
         dbm.create_production_plan("x", 1, 1, 1, "bpc", "invention")  # активность не допускается
     with pytest.raises(ValueError):
         dbm.create_production_plan("x", 1, 0, 1, "bpc", "manufacturing")  # run_count < 1
-
-# ==========================================
-# Legacy API пользовательских BPC (v4: реальные функции поверх `blueprint`)
-# ==========================================
-
-def test_legacy_user_bpc_crud(db):
-    """create_user_bpc / list_user_bpcs_for_bp_with_source / get_user_bpc_by_label.
-    NOTE: job cost is NOT part of the BPC copy anymore - it is an item job
-    property stored in run_costs (tested separately)."""
-    # создание: возвращает id = bp_typeid
-    new_id = dbm.create_user_bpc(
-        bp_typeid=777, label=" whatever ", me=7, te=1, max_runs=25,
-        is_t2=False, source_type="market", base_cost=123.0,
-    )
-    assert new_id == 777
-
-    # список в старом формате; метка формируется из данных чертежа
-    bpcs = dbm.list_user_bpcs_for_bp_with_source(777)
-    assert len(bpcs) == 1
-    b = bpcs[0]
-    assert b['id'] == 777
-    assert b['bp_typeid'] == 777
-    assert b['kind'] == 'bpc'
-    assert b['max_runs'] == 25
-    assert b['me_current'] == 7
-    assert b['te_current'] == 1
-    assert b['source_type'] == "market"
-    assert b['base_cost'] == 123.0
-    assert b['quantity'] == 1  # дефолт
-    # имя-метка: "BPC Unknown (777) (...)" - предмета 777 в items нет в этом тесте,
-    # проверяем только формат-структуру
-    assert b['label'].startswith("BPC ")
-    assert "(Runs: 25, ME: 7, TE: 1)" in b['label']
-
-    # get_user_bpc_by_label: поиск по сформированной метке
-    found = dbm.get_user_bpc_by_label(777, b['label'])
-    assert found is not None
-    assert found['id'] == 777
-    assert dbm.get_user_bpc_by_label(777, "несуществующая метка") is None
-
-    # upsert: повторный вызов обновляет запись, не создаёт дубликат
-    dbm.create_user_bpc(777, label="другая метка", me=10, te=2, max_runs=30,
-                        source_type="copy", base_cost=200.0)
-    assert len(dbm.list_user_bpcs_for_bp_with_source(777)) == 1
-    assert dbm.list_user_bpcs_for_bp_with_source(777)[0]['max_runs'] == 30
-
-    # list_user_bpcs / get_user_bpcs_for_bp
-    assert len(dbm.list_user_bpcs()) == 1
-    assert len(dbm.get_user_bpcs_for_bp(777)) == 1
-    assert dbm.get_user_bpcs_for_bp(888) == []
-
-    # find_identical_bpc
-    hit = dbm.find_identical_bpc(777, me=10, te=2, max_runs=30, base_cost=200.0)
-    assert hit is not None and hit['kind'] == 'bpc'
-    assert dbm.find_identical_bpc(777, me=9, te=2, max_runs=30, base_cost=200.0) is None
 
 def test_module_getattr_fallback(db):
     """Неизвестное старое имя импортируется как заглушка (защита старых импортов)."""
