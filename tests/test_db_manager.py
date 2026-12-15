@@ -8,21 +8,11 @@ sys.path.insert(0, str(BASE_DIR))
 
 import scripts.setup_sql as setup_sql
 import src.db.db_manager as dbm
-
-
-@pytest.fixture()
-def db(tmp_path, monkeypatch):
-    """Временная БД: схема создаётся init_schema, DB_PATH патчится в обоих модулях."""
-    test_db = tmp_path / "test.sqlite"
-    monkeypatch.setattr(setup_sql, "DB_PATH", test_db)
-    monkeypatch.setattr(dbm, "DB_PATH", test_db)
-    setup_sql.init_schema()
-    return test_db
-
+from tests.db_helpers import connect_test_db
 
 def test_schema_has_new_tables_and_no_legacy(db):
     import sqlite3
-    conn = sqlite3.connect(str(db))
+    conn = connect_test_db(db)
     tables = {r[0] for r in conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table'"
     )}
@@ -35,6 +25,21 @@ def test_schema_has_new_tables_and_no_legacy(db):
                    "scenario_components", "scenario_invention"):
         assert legacy not in tables, f"старая таблица {legacy} не удалена"
 
+    # Data-reform: SDE и Market — отдельные файлы БД
+    sde_conn = sqlite3.connect(str(db / "SDE.sqlite"))
+    sde_tables = {r[0] for r in sde_conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    sde_conn.close()
+    for t in ("items", "blueprints", "regions", "decryptors"):
+        assert t in sde_tables, f"нет SDE-таблицы {t}"
+
+    market_conn = sqlite3.connect(str(db / "Market.sqlite"))
+    market_tables = {r[0] for r in market_conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    market_conn.close()
+    assert "price_snapshots" in market_tables
 
 def test_app_settings_default(db):
     settings = dbm.get_app_settings()
@@ -44,7 +49,6 @@ def test_app_settings_default(db):
 
     dbm.update_app_settings(sales_tax_percent=3.0)
     assert dbm.get_app_settings()["sales_tax_percent"] == 3.0
-
 
 def test_blueprint_upsert_and_find(db):
     dbm.upsert_blueprint(1234, "bpc", me=4, te=5, max_runs=10, base_cost=100.0)
@@ -69,7 +73,6 @@ def test_blueprint_upsert_and_find(db):
     assert dbm.delete_blueprint(1234, "bpc") is True
     assert dbm.get_blueprint_entry(1234, "bpc") is None
 
-
 def test_blueprint_validation(db):
     with pytest.raises(ValueError):
         dbm.upsert_blueprint(1, "not_a_kind")
@@ -77,7 +80,6 @@ def test_blueprint_validation(db):
         dbm.upsert_blueprint(1, "bpc", max_runs=0)
     with pytest.raises(ValueError):
         dbm.upsert_blueprint(1, "bpc", quantity=0)
-
 
 def test_invention_skills(db):
     assert dbm.get_invention_skill_bonus(500) == 0.0
@@ -87,17 +89,15 @@ def test_invention_skills(db):
     assert dbm.get_invention_skill_bonus(500) == 0.30
     assert len(dbm.list_invention_skills()) == 1
 
-
 def _make_minimal_sde(db):
     """Минимальные SDE-строки для get_effective_blueprint."""
     import sqlite3
-    conn = sqlite3.connect(str(db))
+    conn = connect_test_db(db)
     conn.execute("INSERT INTO blueprints VALUES (777, 100)")
     conn.execute("INSERT INTO blueprint_activities VALUES (777, 'manufacturing', 300.0, 1)")
     conn.execute("INSERT INTO blueprint_products VALUES (777, 'manufacturing', 888, 20, NULL)")
     conn.commit()
     conn.close()
-
 
 def test_effective_blueprint(db):
     _make_minimal_sde(db)
@@ -114,7 +114,6 @@ def test_effective_blueprint(db):
 
     # нет пользовательской записи → None
     assert dbm.get_effective_blueprint(999, "bpc") is None
-
 
 def test_plan_lifecycle_and_cascade(db):
     plan_id = dbm.create_production_plan(
@@ -157,13 +156,11 @@ def test_plan_lifecycle_and_cascade(db):
     assert dbm.get_plan_strategy(plan_id) == {}
     assert dbm.get_plan_invention(plan_id) is None
 
-
 def test_plan_validation(db):
     with pytest.raises(ValueError):
         dbm.create_production_plan("x", 1, 1, 1, "bpc", "invention")  # активность не допускается
     with pytest.raises(ValueError):
         dbm.create_production_plan("x", 1, 0, 1, "bpc", "manufacturing")  # run_count < 1
-
 
 # ==========================================
 # Legacy API пользовательских BPC (v4: реальные функции поверх `blueprint`)
@@ -219,7 +216,6 @@ def test_legacy_user_bpc_crud(db):
     hit = dbm.find_identical_bpc(777, me=10, te=2, max_runs=30, base_cost=200.0)
     assert hit is not None and hit['kind'] == 'bpc'
     assert dbm.find_identical_bpc(777, me=9, te=2, max_runs=30, base_cost=200.0) is None
-
 
 def test_module_getattr_fallback(db):
     """Неизвестное старое имя импортируется как заглушка (защита старых импортов)."""

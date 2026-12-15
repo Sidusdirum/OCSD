@@ -10,22 +10,13 @@ sys.path.insert(0, str(BASE_DIR))
 
 import scripts.setup_sql as setup_sql
 import src.db.db_manager as dbm
+from tests.db_helpers import connect_test_db
 from src.core.aggregate import aggregate_active_plans
 
 REGION = 10000002
 
-
-@pytest.fixture()
-def db(tmp_path, monkeypatch):
-    test_db = tmp_path / "test.sqlite"
-    monkeypatch.setattr(setup_sql, "DB_PATH", test_db)
-    monkeypatch.setattr(dbm, "DB_PATH", test_db)
-    setup_sql.init_schema()
-    return test_db
-
-
 def _seed_price(db, typeid, min_sell=None, max_buy=None):
-    conn = sqlite3.connect(str(db))
+    conn = connect_test_db(db)
     conn.execute(
         "INSERT OR REPLACE INTO price_snapshots "
         "(typeid, region_id, min_sell_price, max_buy_price) VALUES (?, ?, ?, ?)",
@@ -34,17 +25,15 @@ def _seed_price(db, typeid, min_sell=None, max_buy=None):
     conn.commit()
     conn.close()
 
-
 def _activate(db, plan_id):
-    conn = sqlite3.connect(str(db))
+    conn = connect_test_db(db)
     conn.execute("UPDATE production_plan SET is_active = 1 WHERE id = ?", (plan_id,))
     conn.commit()
     conn.close()
 
-
 def _seed_manufacturing(db):
     """BP 777 -> product 888 (pq=20 per run), material 111 x10."""
-    conn = sqlite3.connect(str(db))
+    conn = connect_test_db(db)
     conn.execute("INSERT INTO blueprints VALUES (777, 100)")
     conn.execute("INSERT INTO blueprint_activities VALUES (777, 'manufacturing', 100.0, 1)")
     conn.execute("INSERT INTO blueprint_products VALUES (777, 'manufacturing', 888, 20, NULL)")
@@ -52,14 +41,12 @@ def _seed_manufacturing(db):
     conn.commit()
     conn.close()
 
-
 def test_empty_pool(db):
     pool = aggregate_active_plans()
     assert pool.plans_count == 0
     assert pool.profit == 0.0
     assert pool.purchases == {}
     assert pool.jobs == {}
-
 
 def test_pool_sums_two_plans(db):
     """Self-consistent check: expectations derived from the same formulas
@@ -99,7 +86,6 @@ def test_pool_sums_two_plans(db):
 
     expected_profit = revenue_net - materials - buy_broker - run_costs
 
-
     # hard checks of key numbers
     assert plan1_items == 400
     assert plan2_items == 800
@@ -131,8 +117,6 @@ def test_pool_sums_two_plans(db):
         pool.profit / pool.revenue_net * 100.0
     )
 
-
-
 def test_pool_purchases_aggregated(db):
     _seed_manufacturing(db)
     _seed_price(db, 888, min_sell=1000.0)
@@ -150,10 +134,9 @@ def test_pool_purchases_aggregated(db):
     assert pur.total_cost == pytest.approx(5.0 * 200)
     assert pur.avg_price == pytest.approx(5.0)
 
-
 def test_pool_invention_aggregated(db):
     """Invention plan: attempts, expected_cost and datacores aggregated."""
-    conn = sqlite3.connect(str(db))
+    conn = connect_test_db(db)
     conn.execute("INSERT INTO blueprints VALUES (500, 100)")
     conn.execute("INSERT INTO blueprints VALUES (600, 100)")
     conn.execute("INSERT INTO blueprint_activities VALUES (600, 'manufacturing', 100.0, 1)")
@@ -195,7 +178,6 @@ def test_pool_invention_aggregated(db):
     # datacores: qty per attempt * attempts
     assert inv.datacores == {1001: 100, 1002: 50}
 
-
 def test_pool_ignores_inactive_plans(db):
     _seed_manufacturing(db)
     p1 = dbm.create_production_plan("П1", 888, 1, 777, "bpc", "manufacturing")
@@ -209,7 +191,7 @@ def test_pool_invention_full_volume_and_inputs(db):
     """Regression: a T2 plan in the pool must use the FULL invention output
     volume (not 1 item) and must list datacores in purchases."""
     import src.db.db_manager as dbm
-    conn = sqlite3.connect(str(db))
+    conn = connect_test_db(db)
     conn.execute("INSERT INTO blueprints VALUES (500, 100)")
     conn.execute("INSERT INTO blueprints VALUES (600, 100)")
     conn.execute("INSERT INTO blueprint_activities VALUES (600, 'manufacturing', 300.0, 1)")

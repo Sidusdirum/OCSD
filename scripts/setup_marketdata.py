@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Dict, Any
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-DB_PATH = BASE_DIR / "data" / "sql" / "Blueprints.sqlite"
+MARKET_DB_PATH = BASE_DIR / "data" / "sql" / "Market.sqlite"
 
 AGGREGATE_URL = "https://market.fuzzwork.co.uk/aggregatecsv.csv.gz"
 DEFAULT_REGION_ID = 10000002  # The Forge (Jita)
@@ -187,8 +187,8 @@ def main():
     print("🚀 OCSD_Flow: Import Market Data (Fuzzwork)")
     print("-" * 60)
 
-    if not DB_PATH.exists():
-        print(f"⚠️ Файл БД не найден: {DB_PATH}")
+    if not MARKET_DB_PATH.exists():
+        print(f"⚠️ Файл БД не найден: {MARKET_DB_PATH}")
         print("💡 Сначала запустите setup_sql.py.")
         return
 
@@ -200,7 +200,7 @@ def main():
     except ValueError:
         print("⚠️ Неверный region_id, используем Jita по умолчанию.")
 
-    conn = sqlite3.connect(str(DB_PATH))
+    conn = sqlite3.connect(str(MARKET_DB_PATH))
     try:
         load_prices(conn, region_id)
     finally:

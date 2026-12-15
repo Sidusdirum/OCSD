@@ -22,23 +22,14 @@ sys.path.insert(0, str(BASE_DIR))
 
 import scripts.setup_sql as setup_sql
 import src.db.db_manager as dbm
+from tests.db_helpers import connect_test_db
 from src.core.aggregate import aggregate_active_plans
 
 REGION = 10000002
 NET_FACTOR = 1 - (2.5 + 3.0) / 100   # taxes from app_settings
 
-
-@pytest.fixture()
-def db(tmp_path, monkeypatch):
-    test_db = tmp_path / "test.sqlite"
-    monkeypatch.setattr(setup_sql, "DB_PATH", test_db)
-    monkeypatch.setattr(dbm, "DB_PATH", test_db)
-    setup_sql.init_schema()
-    return test_db
-
-
 def _seed_price(db, typeid, min_sell=None, max_buy=None):
-    conn = sqlite3.connect(str(db))
+    conn = connect_test_db(db)
     conn.execute(
         "INSERT OR REPLACE INTO price_snapshots "
         "(typeid, region_id, min_sell_price, max_buy_price) VALUES (?, ?, ?, ?)",
@@ -47,16 +38,14 @@ def _seed_price(db, typeid, min_sell=None, max_buy=None):
     conn.commit()
     conn.close()
 
-
 def _activate(db, plan_id):
-    conn = sqlite3.connect(str(db))
+    conn = connect_test_db(db)
     conn.execute("UPDATE production_plan SET is_active = 1 WHERE id = ?", (plan_id,))
     conn.commit()
     conn.close()
 
-
 def _seed_reaction_world(db):
-    conn = sqlite3.connect(str(db))
+    conn = connect_test_db(db)
     conn.execute("INSERT INTO blueprints VALUES (777, 100)")
     conn.execute("INSERT INTO blueprints VALUES (900, 100)")
     conn.execute(
@@ -74,7 +63,6 @@ def _seed_reaction_world(db):
     conn.commit()
     conn.close()
 
-
 def _seed_plans(db, count):
     """Plans of product 888 on BPC 777 (max_runs=4), each run_count=4 (= 1 full launch)."""
     dbm.upsert_blueprint(777, "bpc", max_runs=4)
@@ -85,7 +73,6 @@ def _seed_plans(db, count):
         _activate(db, pid)
         ids.append(pid)
     return ids
-
 
 def test_reaction_pooling_netting(db):
     """Two plans sharing a reaction -> ONE pool batch, netted raw purchases."""
@@ -122,7 +109,6 @@ def test_reaction_pooling_netting(db):
     assert pool.jobs["reaction"].runs == 3
     assert pool.jobs["reaction"].cost == pytest.approx(0.0)   # no run cost configured
 
-
 def test_single_plan_pooling_keeps_numbers(db):
     """One plan: pooled batch == per-plan expansion, delta is zero."""
     _seed_reaction_world(db)
@@ -141,7 +127,6 @@ def test_single_plan_pooling_keeps_numbers(db):
     assert pool.purchases[111].qty == 2
     assert pool.cost_total == pytest.approx(report.cost_total)
     assert pool.profit == pytest.approx(report.profit)
-
 
 def test_reaction_run_cost_charged_on_pool_batch(db):
     """Run cost configured for the reaction product -> charged on batch runs."""
@@ -162,14 +147,13 @@ def test_reaction_run_cost_charged_on_pool_batch(db):
     assert pool.cost_total == pytest.approx(2 * per_plan_cost - 1.0 + 30.0)
     assert pool.profit == pytest.approx(2 * per_plan_profit + 1.0 - 30.0)
 
-
 def test_inactive_plan_reactions_excluded(db):
     """Only active plans contribute reaction demand."""
     _seed_reaction_world(db)
     _seed_price(db, 888, min_sell=1000.0)
     _seed_price(db, 111, max_buy=1.0)
     _seed_plans(db, 2)
-    conn = sqlite3.connect(str(db))
+    conn = connect_test_db(db)
     conn.execute(
         "UPDATE production_plan SET is_active = 0 WHERE id = (SELECT MAX(id) "
         "FROM production_plan)")

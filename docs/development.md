@@ -27,8 +27,12 @@
   Живая БД пересоздана пользователем под run-model, верификация пройдена.
 - Пулинг реакций реализован (aggregate.py); обобщение в глобальный
   неттинг — фаза Global-tree.
-- Тесты: 133 passed.
-- Следующая фаза: **Data-reform** (детали — `6_Data_reform.md`).
+- **Фаза 6 Data-reform — ЗАВЕРШЕНА** (код + тесты + живая верификация):
+  три БД (Main/SDE/Market), get_connection через ATTACH (SDE read-only по
+  URI mode=ro), setup-скрипты разделены, fail-fast при отсутствии файлов
+  БД, тест-инфраструктура на общей фикстуре (conftest) + ATTACH-хелпер.
+- Тесты: 152 passed + 1 skip (ESI-интеграционный, скипается без secrets).
+- Следующая фаза: **Global-tree** (детали — `7_Global_tree.md`).
 
 ## 2. Как работаем (процесс)
 
@@ -55,7 +59,7 @@
 явный runs_per_job (backend инертен). Дизайн-док —
 `docs/archive/5_Run_model.md`.
 
-### Фаза 6 — Data-reform (следующая) → `6_Data_reform.md`
+### Фаза 6 — Data-reform (ЗАВЕРШЕНА) → `6_Data_reform.md`
 Разделение единой БД на три: Main.sqlite (пользовательские данные,
 переименование Blueprints.sqlite) / SDE.sqlite (справочники, read-only) /
 Market.sqlite (снапшоты цен, read-write). Слой подключения — ATTACH;
@@ -168,10 +172,18 @@ pricing UI», идёт вбок от Data-reform (порядок гибкий).
     (пример: 45/20 → материалы на 60 ранов, выручка с 45). Пока НЕ
     критично; фикс позже: свести материалы к фактическому выпуску или
     учитывать surplus (склад, Global-tree).
+16. ATTACH read-only (SDE) через URI `file:...?mode=ro` работает только если
+    главное соединение открыто с `uri=True`; иначе SQLite трактует URI как
+    литеральный путь (и создаёт мусорный файл). Отсутствующий файл БД →
+    FileNotFoundError с подсказкой setup-скрипта (fail fast в get_connection).
 
 ## 6. Тесты
 
-`python -m pytest tests/ -v` — ожидается всё зелёное (сейчас 133).
+`python -m pytest tests/ -v` — ожидается всё зелёное (сейчас 152 passed +
+1 skip). Общая фикстура `db` (три временные БД Main/SDE/Market) — в
+`conftest.py`; прямой коннект к тестовой БД — `tests/db_helpers.py::
+connect_test_db` (Main + ATTACH SDE/Market, unqualified-запросы работают
+как до разделения).
 Файлы: test_db_manager (+step2/step3), test_invention, test_plan_volume,
 test_tree_builder (+_nodes), test_profit, test_aggregate (+_reactions),
 test_blueprints, test_bpc_management, test_job_costs, test_structure_bonus,

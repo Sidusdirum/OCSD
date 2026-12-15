@@ -24,21 +24,12 @@ sys.path.insert(0, str(BASE_DIR))
 
 import scripts.setup_sql as setup_sql
 import src.db.db_manager as dbm
+from tests.db_helpers import connect_test_db
 from src.core.tree_builder import build_scenario_tree
-
-
-@pytest.fixture()
-def db(tmp_path, monkeypatch):
-    test_db = tmp_path / "test.sqlite"
-    monkeypatch.setattr(setup_sql, "DB_PATH", test_db)
-    monkeypatch.setattr(dbm, "DB_PATH", test_db)
-    setup_sql.init_schema()
-    return test_db
-
 
 def _seed_bp(db, bp_typeid, product_typeid, pq, mat_typeid, mat_base, has_me=1):
     """One manufacturing blueprint: bp -> product(pq), material mat_base/run."""
-    conn = sqlite3.connect(str(db))
+    conn = connect_test_db(db)
     conn.execute("INSERT OR IGNORE INTO blueprints VALUES (?, 100)", (bp_typeid,))
     conn.execute(
         "INSERT INTO blueprint_activities VALUES (?, 'manufacturing', 100.0, ?)",
@@ -52,7 +43,6 @@ def _seed_bp(db, bp_typeid, product_typeid, pq, mat_typeid, mat_base, has_me=1):
     conn.commit()
     conn.close()
 
-
 def _find_node(tree, typeid):
     for n in tree:
         if n["typeid"] == typeid:
@@ -61,7 +51,6 @@ def _find_node(tree, typeid):
         if found:
             return found
     return None
-
 
 def test_ceil_per_launch_27_vs_30(db):
     """Packaging runs into launches changes raw-material waste (27 vs 30)."""
@@ -80,7 +69,6 @@ def test_ceil_per_launch_27_vs_30(db):
         runs_per_job=1, jobs_root_override=10)
     assert _find_node(tree_split, 700)["qty"] == 30
 
-
 def test_base_one_me_exception_mtu(db):
     """base==1 material is NOT reduced by ME: per_job stays full launch size."""
     # bp 500 -> product 600 (pq=1), material 700 base 1, has_me=1.
@@ -92,7 +80,6 @@ def test_base_one_me_exception_mtu(db):
         runs_per_job=10, jobs_root_override=1)
     assert _find_node(tree, 700)["qty"] == 10
 
-
 def test_bonus_applied_after_me(db):
     """Structure ME bonus multiplies after BPC ME; still one ceil per launch."""
     # bp 500 -> product 600 (pq=1), material 700 base 10, has_me=1.
@@ -103,7 +90,6 @@ def test_bonus_applied_after_me(db):
         bp_typeid=500, total_product_qty=10, me=10, bpc_max_runs=10,
         runs_per_job=10, jobs_root_override=1, structure_me_bonus=10.0)
     assert _find_node(tree, 700)["qty"] == 81
-
 
 def test_runs_per_job_defaults_to_max_runs(db):
     """Omitting runs_per_job -> full launch (identical to bpc_max_runs)."""

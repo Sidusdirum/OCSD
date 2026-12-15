@@ -11,20 +11,11 @@ sys.path.insert(0, str(BASE_DIR))
 
 import scripts.setup_sql as setup_sql
 import src.db.db_manager as dbm
-
-
-@pytest.fixture()
-def db(tmp_path, monkeypatch):
-    test_db = tmp_path / "test.sqlite"
-    monkeypatch.setattr(setup_sql, "DB_PATH", test_db)
-    monkeypatch.setattr(dbm, "DB_PATH", test_db)
-    setup_sql.init_schema()
-    return test_db
-
+from tests.db_helpers import connect_test_db
 
 def _seed_sde(db):
     """Минимальный SDE: BP 777 -> продукт 888; reaction BP 900: 111+222 -> 333."""
-    conn = sqlite3.connect(str(db))
+    conn = connect_test_db(db)
     conn.execute("INSERT INTO blueprints VALUES (777, 100)")
     conn.execute("INSERT INTO blueprint_activities VALUES (777, 'manufacturing', 300.0, 1)")
     conn.execute("INSERT INTO blueprint_products VALUES (777, 'manufacturing', 888, 20, NULL)")
@@ -37,7 +28,6 @@ def _seed_sde(db):
     conn.commit()
     conn.close()
 
-
 # ==========================================
 # delete_blueprint: проверка ссылок
 # ==========================================
@@ -46,7 +36,6 @@ def test_delete_blueprint_free_when_unused(db):
     dbm.upsert_blueprint(1234, "bpc", me=1, max_runs=5)
     assert dbm.delete_blueprint(1234, "bpc") is True
     assert dbm.get_blueprint_entry(1234, "bpc") is None
-
 
 def test_delete_blueprint_blocked_by_plan(db):
     _seed_sde(db)
@@ -62,7 +51,6 @@ def test_delete_blueprint_blocked_by_plan(db):
     assert dbm.delete_blueprint(777, "bpc", force=True) is True
     # план остался (FK на SDE-чертеж не навешен - удаление BPC план не ломает)
     assert dbm.get_production_plan(plan_id) is not None
-
 
 def test_delete_blueprint_blocked_by_invention(db):
     _seed_sde(db)
@@ -85,11 +73,9 @@ def test_delete_blueprint_blocked_by_invention(db):
     with pytest.raises(ValueError):
         dbm.delete_blueprint(777, "bpc")
 
-
 def test_find_blueprint_references_empty(db):
     refs = dbm.find_blueprint_references(1234, "bpc")
     assert refs == {"plans": [], "inventions": []}
-
 
 # ==========================================
 # get_reaction_products_for_materials
@@ -112,7 +98,6 @@ def test_reaction_products_found(db):
 
     assert by_material[111]["material_quantity_per_bp"] == 2.0
     assert by_material[222]["material_quantity_per_bp"] == 1.0
-
 
 def test_reaction_products_empty(db):
     _seed_sde(db)

@@ -20,6 +20,7 @@ sys.path.insert(0, str(BASE_DIR))
 
 import scripts.setup_sql as setup_sql
 import src.db.db_manager as dbm
+from tests.db_helpers import connect_test_db
 from src.core.bpc_management import (
     create_scenario,
     get_scenario_by_id,
@@ -32,26 +33,15 @@ from src.core.bpc_management import (
     get_plan_full,
 )
 
-
-@pytest.fixture()
-def db(tmp_path, monkeypatch):
-    test_db = tmp_path / "test.sqlite"
-    monkeypatch.setattr(setup_sql, "DB_PATH", test_db)
-    monkeypatch.setattr(dbm, "DB_PATH", test_db)
-    setup_sql.init_schema()
-    return test_db
-
-
 def _seed_sde(db):
     """Minimal SDE: BP 777 produces product 888 (pq=20 per run)."""
-    conn = sqlite3.connect(str(db))
+    conn = connect_test_db(db)
     conn.execute("INSERT INTO items (typeid, name_en, name_ru) VALUES (888, 'Test', 'Тест')")
     conn.execute("INSERT INTO blueprints VALUES (777, 100)")
     conn.execute("INSERT INTO blueprint_activities VALUES (777, 'manufacturing', 300.0, 1)")
     conn.execute("INSERT INTO blueprint_products VALUES (777, 'manufacturing', 888, 20, NULL)")
     conn.commit()
     conn.close()
-
 
 def test_create_scenario_keeps_existing_bpc_params(db):
     """Existing BPC copy is never modified by create_scenario;
@@ -90,7 +80,6 @@ def test_create_scenario_keeps_existing_bpc_params(db):
     assert s['status'] == "planned"
     assert s['is_invention_scenario'] is False
 
-
 def test_create_scenario_creates_missing_copy_with_defaults(db):
     """Missing BPC copy is created with defaults."""
     _seed_sde(db)
@@ -104,18 +93,15 @@ def test_create_scenario_creates_missing_copy_with_defaults(db):
     assert dbm.get_run_price(888) == pytest.approx(50.0)
     assert get_scenario_by_id(sid)['bp_typeid'] == 777
 
-
 def test_duplicate_label_raises(db):
     _seed_sde(db)
     create_scenario(777, "Дубль", 1)
     with pytest.raises(ValueError, match="already exists"):
         create_scenario(777, "Дубль", 1)
 
-
 def test_unknown_bp_raises(db):
     with pytest.raises(ValueError, match="not found"):
         create_scenario(999999, "X", 1)
-
 
 def test_list_and_group(db):
     _seed_sde(db)
@@ -129,7 +115,6 @@ def test_list_and_group(db):
     groups = group_scenarios_by_product()
     assert list(groups.keys()) == [888]
     assert len(groups[888]) == 2
-
 
 def test_active_scenario_switch(db):
     _seed_sde(db)
@@ -145,7 +130,6 @@ def test_active_scenario_switch(db):
     with pytest.raises(ValueError, match="not found"):
         set_active_scenario(999999)
 
-
 def test_strategy_roundtrip(db):
     _seed_sde(db)
     sid = create_scenario(777, "Стратегия", 1)
@@ -155,7 +139,6 @@ def test_strategy_roundtrip(db):
     set_component_strategy(sid, 111, False)  # upsert
 
     assert get_strategy_map_for_scenario(sid) == {111: False, 222: False}
-
 
 def test_delete_plan(db):
     _seed_sde(db)
@@ -169,7 +152,6 @@ def test_delete_plan(db):
 
     # NOTE: job cost survives plan deletion (it is an item property)
     assert dbm.get_run_price(888) >= 0.0
-
 
 def test_get_plan_full(db):
     _seed_sde(db)

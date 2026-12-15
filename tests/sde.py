@@ -10,11 +10,11 @@ import sqlite3
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-DB_PATH = BASE_DIR / "data" / "sql" / "Blueprints.sqlite"
+SDE_DB_PATH = BASE_DIR / "data" / "sql" / "SDE.sqlite"
 
 
 def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(DB_PATH))
+    conn = sqlite3.connect(str(SDE_DB_PATH))
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -439,12 +439,12 @@ def check_activities_summary(conn: sqlite3.Connection) -> None:
 # ==========================================
 
 def main() -> None:
-    if not DB_PATH.exists():
-        print(f"❌ Файл БД не найден: {DB_PATH}")
+    if not SDE_DB_PATH.exists():
+        print(f"❌ Файл БД не найден: {SDE_DB_PATH}")
         print("💡 Сначала запустите: python scripts/setup_sql.py и setup_staticdata.py")
         return
 
-    print(f"🔍 Проверка SDE в БД: {DB_PATH}")
+    print(f"🔍 Проверка SDE в БД: {SDE_DB_PATH}")
 
     conn = _connect()
     try:

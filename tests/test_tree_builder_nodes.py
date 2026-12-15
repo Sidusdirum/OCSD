@@ -10,22 +10,13 @@ sys.path.insert(0, str(BASE_DIR))
 
 import scripts.setup_sql as setup_sql
 import src.db.db_manager as dbm
+from tests.db_helpers import connect_test_db
 from src.core.tree_builder import build_scenario_tree
 
 REGION = 10000002
 
-
-@pytest.fixture()
-def db(tmp_path, monkeypatch):
-    test_db = tmp_path / "test.sqlite"
-    monkeypatch.setattr(setup_sql, "DB_PATH", test_db)
-    monkeypatch.setattr(dbm, "DB_PATH", test_db)
-    setup_sql.init_schema()
-    return test_db
-
-
 def _seed_price(db, typeid, min_sell=None, max_buy=None):
-    conn = sqlite3.connect(str(db))
+    conn = connect_test_db(db)
     conn.execute(
         "INSERT OR REPLACE INTO price_snapshots "
         "(typeid, region_id, min_sell_price, max_buy_price) VALUES (?, ?, ?, ?)",
@@ -33,7 +24,6 @@ def _seed_price(db, typeid, min_sell=None, max_buy=None):
     )
     conn.commit()
     conn.close()
-
 
 # ==========================================
 # 1. Per-node ME: component ME comes from its OWN BPC
@@ -44,7 +34,7 @@ def _seed_two_level(db):
     Root BP 600 produces product 888 (pq=20), material: comp 700 x10.
     Comp BP 500: material raw 111 x5, product 700 (pq=10).
     """
-    conn = sqlite3.connect(str(db))
+    conn = connect_test_db(db)
     conn.execute("INSERT INTO blueprints VALUES (500, 100)")
     conn.execute("INSERT INTO blueprints VALUES (600, 100)")
     conn.execute("INSERT INTO blueprint_activities VALUES (500, 'manufacturing', 100.0, 1)")
@@ -55,7 +45,6 @@ def _seed_two_level(db):
     conn.execute("INSERT INTO blueprint_materials VALUES (600, 'manufacturing', 700, 10.0)")
     conn.commit()
     conn.close()
-
 
 def test_per_node_me_from_own_bpc(db):
     _seed_two_level(db)
@@ -87,7 +76,6 @@ def test_per_node_me_from_own_bpc(db):
     assert raw["typeid"] == 111
     assert raw["qty"] == 80
 
-
 def test_no_bpc_entry_defaults(db):
     """Without a user BPC entry: me=0, max_runs=1."""
     _seed_two_level(db)
@@ -102,14 +90,13 @@ def test_no_bpc_entry_defaults(db):
     # per_job = ceil(5 * 1 * 1) = 5; qty = 5*20 = 100
     assert raw["qty"] == 100
 
-
 # ==========================================
 # 2. product_quantity > 1 (ammo-like)
 # ==========================================
 
 def test_product_quantity_root(db):
     """Root bp produces 100 units per run: jobs = ceil(total/(runs*pq))."""
-    conn = sqlite3.connect(str(db))
+    conn = connect_test_db(db)
     conn.execute("INSERT INTO blueprints VALUES (800, 100)")
     conn.execute("INSERT INTO blueprint_activities VALUES (800, 'manufacturing', 10.0, 1)")
     conn.execute("INSERT INTO blueprint_products VALUES (800, 'manufacturing', 801, 100, NULL)")
@@ -125,10 +112,9 @@ def test_product_quantity_root(db):
     # per_job = ceil(5*1*10) = 50; qty = 50*1 = 50
     assert mat["qty"] == 50
 
-
 def test_product_quantity_component(db):
     """Component with pq>1: fewer jobs than units."""
-    conn = sqlite3.connect(str(db))
+    conn = connect_test_db(db)
     # root: product 999 pq=1, material 901 x4
     conn.execute("INSERT INTO blueprints VALUES (950, 100)")
     conn.execute("INSERT INTO blueprint_activities VALUES (950, 'manufacturing', 10.0, 1)")
@@ -153,7 +139,6 @@ def test_product_quantity_component(db):
     assert comp["product_quantity"] == 50
     assert comp["jobs_needed"] == 8
 
-
 # ==========================================
 # 3. Reaction nodes
 # ==========================================
@@ -163,7 +148,7 @@ def _seed_reaction(db):
     Root BP 950 produces 999 (pq=1), material 333 x5.
     333 has NO manufacturing bp; reaction BP 900: raw 111 x2 -> 333 x10.
     """
-    conn = sqlite3.connect(str(db))
+    conn = connect_test_db(db)
     conn.execute("INSERT INTO blueprints VALUES (950, 100)")
     conn.execute("INSERT INTO blueprint_activities VALUES (950, 'manufacturing', 10.0, 1)")
     conn.execute("INSERT INTO blueprint_products VALUES (950, 'manufacturing', 999, 1, NULL)")
@@ -175,7 +160,6 @@ def _seed_reaction(db):
     conn.execute("INSERT INTO blueprint_products VALUES (900, 'reaction', 333, 10, NULL)")
     conn.commit()
     conn.close()
-
 
 def test_reaction_node(db):
     _seed_reaction(db)
@@ -203,13 +187,12 @@ def test_reaction_node(db):
     assert raw["qty"] == 10
     assert raw["has_me"] == 0
 
-
 def test_reaction_partial_output_scaling(db):
     """
     Need 5 units of 333, reaction yields 10 per pass -> jobs=1,
     scale = 5/10 = 0.5 -> raw materials halved (5 instead of 10).
     """
-    conn = sqlite3.connect(str(db))
+    conn = connect_test_db(db)
     # root: product 999 (pq=1), material 333 x5
     conn.execute("INSERT INTO blueprints VALUES (950, 100)")
     conn.execute("INSERT INTO blueprint_activities VALUES (950, 'manufacturing', 10.0, 1)")
@@ -237,7 +220,6 @@ def test_reaction_partial_output_scaling(db):
     assert raw["typeid"] == 111
     assert raw["qty"] == 1
 
-
 def test_reaction_disabled_by_strategy(db):
     """Strategy 'buy 333' -> no reaction node, plain purchased leaf."""
     _seed_reaction(db)
@@ -248,7 +230,6 @@ def test_reaction_disabled_by_strategy(db):
     assert node["produce"] is False
     assert node["children"] == []
     assert node["qty"] == 50
-
 
 # ==========================================
 # 4. Validation & depth limit
@@ -263,7 +244,6 @@ def test_validation(db):
     with pytest.raises(ValueError):
         build_scenario_tree(600, 0, 0, 10)     # qty < 1
 
-
 def test_depth_limit(db):
     """depth_limit=0 -> materials of root are built, but no children below."""
     _seed_two_level(db)
@@ -272,7 +252,6 @@ def test_depth_limit(db):
     comp = tree[0]
     # materials of root exist, but their children are not built
     assert comp["children"] == []
-
 
 def test_depth_limit_two_levels(db):
     """depth_limit=1 -> one level of children under the component."""

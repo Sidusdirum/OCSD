@@ -9,6 +9,7 @@ sys.path.insert(0, str(BASE_DIR))
 
 import scripts.setup_sql as setup_sql
 import src.db.db_manager as dbm
+from tests.db_helpers import connect_test_db
 from src.core.tree_builder import (
     build_scenario_tree,
     apply_scenario,
@@ -16,18 +17,8 @@ from src.core.tree_builder import (
 
 REGION = 10000002  # DEFAULT_REGION_ID (The Forge)
 
-
-@pytest.fixture()
-def db(tmp_path, monkeypatch):
-    test_db = tmp_path / "test.sqlite"
-    monkeypatch.setattr(setup_sql, "DB_PATH", test_db)
-    monkeypatch.setattr(dbm, "DB_PATH", test_db)
-    setup_sql.init_schema()
-    return test_db
-
-
 def _seed_price(db, typeid, min_sell=None, max_buy=None):
-    conn = sqlite3.connect(str(db))
+    conn = connect_test_db(db)
     conn.execute(
         "INSERT OR REPLACE INTO price_snapshots "
         "(typeid, region_id, min_sell_price, max_buy_price) VALUES (?, ?, ?, ?)",
@@ -35,7 +26,6 @@ def _seed_price(db, typeid, min_sell=None, max_buy=None):
     )
     conn.commit()
     conn.close()
-
 
 def _seed_sde(db):
     """
@@ -45,7 +35,7 @@ def _seed_sde(db):
       BP 600 производит продукт 888 (20 за ран),
       материалы 600: компонент 700 × 10.
     """
-    conn = sqlite3.connect(str(db))
+    conn = connect_test_db(db)
     conn.execute("INSERT INTO items (typeid, name_en, name_ru) VALUES (111, 'Raw', 'Сырьё')")
     conn.execute("INSERT INTO items (typeid, name_en, name_ru) VALUES (700, 'Comp', 'Компонент')")
     conn.execute("INSERT INTO items (typeid, name_en, name_ru) VALUES (888, 'Product', 'Продукт')")
@@ -60,7 +50,6 @@ def _seed_sde(db):
     conn.commit()
     conn.close()
 
-
 # ==========================================
 # apply_scenario: валидация и количества
 # ==========================================
@@ -73,7 +62,6 @@ def test_apply_scenario_validation():
         apply_scenario(tree, total_product_qty=10, me=0, bpc_max_runs=0)
     with pytest.raises(ValueError, match="total_product_qty"):
         apply_scenario(tree, total_product_qty=0, me=0, bpc_max_runs=10)
-
 
 def test_apply_scenario_quantities():
     tree = [{"typeid": 1, "quantity_per_run": 10.0, "has_me": 1, "children": []}]
@@ -88,7 +76,6 @@ def test_apply_scenario_quantities():
     tree_nomme = [{"typeid": 1, "quantity_per_run": 10.0, "has_me": 0, "children": []}]
     result = apply_scenario(tree_nomme, total_product_qty=100, me=5, bpc_max_runs=20)
     assert result[0]["qty"] == 1000
-
 
 # ==========================================
 # build_scenario_tree: цены в узлах
@@ -115,7 +102,6 @@ def test_tree_prices_single_level(db):
     # сырьё «производим» (children нет) → produce_unit_cost = max_buy = 90
     assert node["produce_price"] == pytest.approx(90.0)
 
-
 def test_tree_prices_two_levels(db):
     """Двухуровневое дерево: produce_price компонента учитывает сырьё."""
     _seed_sde(db)
@@ -140,7 +126,6 @@ def test_tree_prices_two_levels(db):
     assert raw["typeid"] == 111
     assert raw["buy_price"] == pytest.approx(90.0)
 
-
 def test_tree_prices_missing(db):
     """Нет цен в БД → полей цен нет (модель покажет пустую ячейку)."""
     _seed_sde(db)
@@ -149,7 +134,6 @@ def test_tree_prices_missing(db):
     assert "buy_price" not in node
     assert "sell_price" not in node
     assert "produce_price" not in node
-
 
 def test_tree_strategy_buy_nodes(db):
     """Узлы 'покупаем' (produce=False) не имеют produce_price."""
@@ -164,7 +148,6 @@ def test_tree_strategy_buy_nodes(db):
     assert node["produce"] is False
     assert node["buy_price"] == pytest.approx(90.0)
     assert "produce_price" not in node
-
 
 def test_tree_prices_consistent_with_profit(db):
     """Дерево: buy за единицу; profit.cost_materials = закупка на весь объём."""

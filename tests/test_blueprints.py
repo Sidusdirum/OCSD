@@ -10,28 +10,18 @@ sys.path.insert(0, str(BASE_DIR))
 
 import scripts.setup_sql as setup_sql
 import src.db.db_manager as dbm
+from tests.db_helpers import connect_test_db
 import src.core.blueprints as bpsm
-
-
-@pytest.fixture()
-def db(tmp_path, monkeypatch):
-    test_db = tmp_path / "test.sqlite"
-    monkeypatch.setattr(setup_sql, "DB_PATH", test_db)
-    monkeypatch.setattr(dbm, "DB_PATH", test_db)
-    setup_sql.init_schema()
-    return test_db
-
 
 def _seed_sde(db):
     """BP 777 -> продукт 888 (manufacturing)."""
-    conn = sqlite3.connect(str(db))
+    conn = connect_test_db(db)
     conn.execute("INSERT INTO items (typeid, name_en, name_ru) VALUES (888, 'Test', 'Тест')")
     conn.execute("INSERT INTO blueprints VALUES (777, 100)")
     conn.execute("INSERT INTO blueprint_activities VALUES (777, 'manufacturing', 100.0, 1)")
     conn.execute("INSERT INTO blueprint_products VALUES (777, 'manufacturing', 888, 20, NULL)")
     conn.commit()
     conn.close()
-
 
 # ==========================================
 # User blueprints
@@ -49,7 +39,6 @@ def test_list_user_blueprints_with_details(db):
     assert by_id[777]['product_name'] == "Тест"
     assert by_id[888]['product_typeid'] is None
 
-
 def test_list_filter_by_kind(db):
     _seed_sde(db)
     bpsm.create_user_blueprint(777, "bpc")
@@ -58,7 +47,6 @@ def test_list_filter_by_kind(db):
     assert len(bpsm.list_user_blueprints(kind="bpo")) == 1
     with pytest.raises(ValueError):
         bpsm.list_user_blueprints(kind="bad")
-
 
 def test_create_update_delete_cycle(db):
     bpsm.create_user_blueprint(1234, "bpc", me=1, max_runs=5)
@@ -78,7 +66,6 @@ def test_create_update_delete_cycle(db):
     assert bpsm.delete_user_blueprint(1234, "bpc") is True
     assert bpsm.get_user_blueprint(1234, "bpc") is None
 
-
 def test_delete_blocked_by_references(db):
     _seed_sde(db)
     bpsm.create_user_blueprint(777, "bpc", max_runs=10)
@@ -92,7 +79,6 @@ def test_delete_blocked_by_references(db):
 
     # force=True обходит проверку
     assert bpsm.delete_user_blueprint(777, "bpc", force=True) is True
-
 
 # ==========================================
 # Plans & pool
@@ -116,7 +102,6 @@ def test_plan_lifecycle(db):
     assert bpsm.delete_plan(plan_id) is True
     assert bpsm.get_plan(plan_id) is None
 
-
 def test_pool_many_active_plans(db):
     """is_active = «в пуле»: активных может быть много."""
     _seed_sde(db)
@@ -126,7 +111,6 @@ def test_pool_many_active_plans(db):
     bpsm.set_plan_in_pool(p2, True)
     pool_ids = {p['id'] for p in bpsm.list_pool_plans()}
     assert pool_ids == {p1, p2}
-
 
 def test_create_t2_plan_with_invention(db):
     _seed_sde(db)

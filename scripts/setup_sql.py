@@ -2,17 +2,32 @@ import sqlite3
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-DB_PATH = BASE_DIR / "data" / "sql" / "Blueprints.sqlite"
+SQL_DIR = BASE_DIR / "data" / "sql"
+
+# Data-reform (фаза 6): единая БД разделена на три с разным жизненным циклом:
+#   Main.sqlite   — пользовательские данные (планы, чертежи, run_costs,
+#                   настройки); read-write;
+#   SDE.sqlite    — SDE-справочники; read-only, пересоздаётся setup_staticdata;
+#   Market.sqlite — снапшоты цен; read-write (setup_marketdata + будущий
+#                   авто-апдейт цен в приложении).
+# Пересоздание SDE/Market НЕ трогает пользовательские данные.
+MAIN_DB_PATH = SQL_DIR / "Main.sqlite"
+SDE_DB_PATH = SQL_DIR / "SDE.sqlite"
+MARKET_DB_PATH = SQL_DIR / "Market.sqlite"
 
 
-def init_schema() -> None:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH))
+def _connect(path: Path) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return sqlite3.connect(str(path))
+
+
+def init_main_schema() -> None:
+    """Пользовательские данные: планы, чертежи, run_costs, настройки."""
+    conn = _connect(MAIN_DB_PATH)
     cur = conn.cursor()
 
-    print("🗑️ Очистка и пересоздание всех таблиц...")
+    print("🗑️ Main: очистка и пересоздание пользовательских таблиц...")
     tables_to_drop = [
-        # Пользовательские таблицы
         "plan_invention",
         "plan_strategy",
         "production_plan",
@@ -27,8 +42,163 @@ def init_schema() -> None:
         "bpc_sources",
         "user_bpc",
         "tax_profile",
-        # Всё остальное пересоздаётся начисто
-        "price_snapshots",
+    ]
+    for table in tables_to_drop:
+        cur.execute(f"DROP TABLE IF EXISTS {table}")
+
+    # ==========================================
+    # Пользовательские чертежи (BPC/BPO/reaction)
+    # ==========================================
+
+    cur.execute("""
+        CREATE TABLE blueprint (
+            bp_typeid INTEGER NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('bpo', 'bpc', 'reaction')),
+            me INTEGER NOT NULL DEFAULT 0,
+            te INTEGER NOT NULL DEFAULT 0,
+            max_runs INTEGER NOT NULL DEFAULT 1 CHECK (max_runs >= 1),
+            source TEXT,
+            base_cost REAL NOT NULL DEFAULT 0,
+            quantity INTEGER NOT NULL DEFAULT 1 CHECK (quantity >= 1),
+            PRIMARY KEY (bp_typeid, kind)
+        )
+    """)
+
+    # ==========================================
+    # Стоимость рана по активностям (run_costs).
+    # run_price - линейная ставка за ОДИН ран активности (manufacturing /
+    # invention / reaction): деньги линейны по ранам, упаковка в запуски на
+    # них не влияет. Ключ локации заложен на будущее (SCC / facility tax:
+    # разные цены для разных систем/регионов); сегодня UI работает только
+    # с location_key = 'default'.
+    # ==========================================
+
+    cur.execute("""
+        CREATE TABLE run_costs (
+            typeid INTEGER NOT NULL,
+            activity TEXT NOT NULL DEFAULT 'manufacturing'
+                CHECK (activity IN ('manufacturing', 'invention', 'reaction')),
+            location_key TEXT NOT NULL DEFAULT 'default',
+            run_price REAL NOT NULL DEFAULT 0,
+            PRIMARY KEY (typeid, activity, location_key)
+        )
+    """)
+
+    # ==========================================
+    # Навыки инвента (заполняются вручную)
+    # ==========================================
+
+    cur.execute("""
+        CREATE TABLE invention_skills (
+            t1_bp_typeid INTEGER PRIMARY KEY,
+            skill_bonus REAL NOT NULL DEFAULT 0.0
+        )
+    """)
+
+    # ==========================================
+    # Настройки приложения (одна строка)
+    # ==========================================
+
+    cur.execute("""
+        CREATE TABLE app_settings (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            sales_tax_percent REAL NOT NULL DEFAULT 2.5,
+            broker_fee_percent REAL NOT NULL DEFAULT 3.0,
+            structure_me_bonus_t1 REAL NOT NULL DEFAULT 0.0,
+            structure_me_bonus_upwell REAL NOT NULL DEFAULT 0.0,
+            structure_me_bonus_t2 REAL NOT NULL DEFAULT 0.0,
+            structure_me_bonus_drones REAL NOT NULL DEFAULT 0.0,
+            skills_implants_invention_bonus REAL NOT NULL DEFAULT 0.0
+        )
+    """)
+    cur.execute(
+        "INSERT INTO app_settings (id, sales_tax_percent, broker_fee_percent) "
+        "VALUES (1, 2.5, 3.0)"
+    )
+
+    # ==========================================
+    # План производства
+    # run_count = ЧИСЛО РАНОВ (ран — атом выхода/денег). Запуски (джобы)
+    # производны: jobs = ceil(run_count / runs_per_job).
+    # runs_per_job = ранов на один запуск (1..max_runs копии); NULL =
+    # брать max_runs копии чертёжа.
+    # ==========================================
+
+    cur.execute("""
+        CREATE TABLE production_plan (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            label TEXT NOT NULL UNIQUE,
+            product_typeid INTEGER NOT NULL,
+            run_count INTEGER NOT NULL DEFAULT 1 CHECK (run_count >= 1),
+            runs_per_job INTEGER CHECK (runs_per_job IS NULL OR runs_per_job >= 1),
+            blueprint_bp_typeid INTEGER NOT NULL,
+            blueprint_kind TEXT NOT NULL CHECK (blueprint_kind IN ('bpo', 'bpc', 'reaction')),
+            activity TEXT NOT NULL CHECK (activity IN ('manufacturing', 'reaction')),
+            is_active INTEGER NOT NULL DEFAULT 0,
+            structure_me_bonus_key TEXT NOT NULL DEFAULT 'none',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
+    # ==========================================
+    # Стратегия (по typeid, без activity)
+    # ==========================================
+
+    cur.execute("""
+        CREATE TABLE plan_strategy (
+            plan_id INTEGER NOT NULL,
+            typeid INTEGER NOT NULL,
+            produce_self INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY (plan_id, typeid),
+            FOREIGN KEY(plan_id) REFERENCES production_plan(id) ON DELETE CASCADE
+        )
+    """)
+
+    # ==========================================
+    # Параметры инвеента (одна на план, только для T2)
+    # ==========================================
+
+    cur.execute("""
+        CREATE TABLE plan_invention (
+            plan_id INTEGER PRIMARY KEY,
+            t1_bp_typeid INTEGER NOT NULL,
+            t1_bpc_runs INTEGER NOT NULL DEFAULT 1 CHECK (t1_bpc_runs >= 1),
+            t1_invention_run_price REAL NOT NULL DEFAULT 0,
+            t2_manufacturing_run_price REAL NOT NULL DEFAULT 0,
+            datacore_a_typeid INTEGER NOT NULL,
+            datacore_a_qty INTEGER NOT NULL,
+            datacore_b_typeid INTEGER NOT NULL,
+            datacore_b_qty INTEGER NOT NULL,
+            decryptor_typeid INTEGER,
+            t2_bp_typeid INTEGER NOT NULL,
+            t2_product_typeid INTEGER NOT NULL,
+            FOREIGN KEY(plan_id) REFERENCES production_plan(id) ON DELETE CASCADE
+        )
+    """)
+
+    # ==========================================
+    # Индексы
+    # ==========================================
+
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_blueprint_kind ON blueprint(kind)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_plan_strategy_typeid ON plan_strategy(typeid)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_plan_invention_t2bp ON plan_invention(t2_bp_typeid)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_production_plan_active ON production_plan(is_active)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_production_plan_product ON production_plan(product_typeid)")
+
+    conn.commit()
+    conn.close()
+    print(f"✅ Main schema recreated: {MAIN_DB_PATH}")
+
+
+def init_sde_schema() -> None:
+    """SDE-справочники: предметы, группы, категории, регионы, системы,
+    чертежи, декрипторы."""
+    conn = _connect(SDE_DB_PATH)
+    cur = conn.cursor()
+
+    print("🗑️ SDE: очистка и пересоздание справочников...")
+    tables_to_drop = [
         "decryptors",
         "blueprint_products",
         "blueprint_materials",
@@ -167,138 +337,30 @@ def init_schema() -> None:
     )
 
     # ==========================================
-    # Пользовательские чертежи (BPC/BPO/reaction)
+    # Индексы
     # ==========================================
 
-    cur.execute("""
-        CREATE TABLE blueprint (
-            bp_typeid INTEGER NOT NULL,
-            kind TEXT NOT NULL CHECK (kind IN ('bpo', 'bpc', 'reaction')),
-            me INTEGER NOT NULL DEFAULT 0,
-            te INTEGER NOT NULL DEFAULT 0,
-            max_runs INTEGER NOT NULL DEFAULT 1 CHECK (max_runs >= 1),
-            source TEXT,
-            base_cost REAL NOT NULL DEFAULT 0,
-            quantity INTEGER NOT NULL DEFAULT 1 CHECK (quantity >= 1),
-            PRIMARY KEY (bp_typeid, kind)
-        )
-    """)
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_items_group ON items(group_id)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_groups_category ON item_groups(category_id)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_systems_region ON solar_systems(region_id)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_bp_activities ON blueprint_activities(activity)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_bp_activities_has_me ON blueprint_activities(activity, has_me)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_bp_materials_lookup ON blueprint_materials(blueprint_typeid, activity)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_bp_products_lookup ON blueprint_products(activity, product_typeid)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_bp_products_bp ON blueprint_products(blueprint_typeid, activity)")
 
-    # ==========================================
-    # Стоимость рана по активностям (run_costs).
-    # run_price - линейная ставка за ОДИН ран активности (manufacturing /
-    # invention / reaction): деньги линейны по ранам, упаковка в запуски на
-    # них не влияет. Ключ локации заложен на будущее (SCC / facility tax:
-    # разные цены для разных систем/регионов); сегодня UI работает только
-    # с location_key = 'default'.
-    # ==========================================
+    conn.commit()
+    conn.close()
+    print(f"✅ SDE schema recreated: {SDE_DB_PATH}")
 
-    cur.execute("""
-        CREATE TABLE run_costs (
-            typeid INTEGER NOT NULL,
-            activity TEXT NOT NULL DEFAULT 'manufacturing'
-                CHECK (activity IN ('manufacturing', 'invention', 'reaction')),
-            location_key TEXT NOT NULL DEFAULT 'default',
-            run_price REAL NOT NULL DEFAULT 0,
-            PRIMARY KEY (typeid, activity, location_key)
-        )
-    """)
 
-    # ==========================================
-    # Навыки инвента (заполняются вручную)
-    # ==========================================
+def init_market_schema() -> None:
+    """Маркет: снапшоты цен."""
+    conn = _connect(MARKET_DB_PATH)
+    cur = conn.cursor()
 
-    cur.execute("""
-        CREATE TABLE invention_skills (
-            t1_bp_typeid INTEGER PRIMARY KEY,
-            skill_bonus REAL NOT NULL DEFAULT 0.0
-        )
-    """)
-
-    # ==========================================
-    # Настройки приложения (одна строка)
-    # ==========================================
-
-    cur.execute("""
-        CREATE TABLE app_settings (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            sales_tax_percent REAL NOT NULL DEFAULT 2.5,
-            broker_fee_percent REAL NOT NULL DEFAULT 3.0,
-            structure_me_bonus_t1 REAL NOT NULL DEFAULT 0.0,
-            structure_me_bonus_upwell REAL NOT NULL DEFAULT 0.0,
-            structure_me_bonus_t2 REAL NOT NULL DEFAULT 0.0,
-            structure_me_bonus_drones REAL NOT NULL DEFAULT 0.0,
-            skills_implants_invention_bonus REAL NOT NULL DEFAULT 0.0
-        )
-    """)
-    cur.execute(
-        "INSERT INTO app_settings (id, sales_tax_percent, broker_fee_percent) "
-        "VALUES (1, 2.5, 3.0)"
-    )
-
-    # ==========================================
-    # План производства
-    # run_count = ЧИСЛО РАНОВ (ран — атом выхода/денег). Запуски (джобы)
-    # производны: jobs = ceil(run_count / runs_per_job).
-    # runs_per_job = ранов на один запуск (1..max_runs копии); NULL =
-    # брать max_runs копии чертёжа.
-    # ==========================================
-
-    cur.execute("""
-        CREATE TABLE production_plan (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            label TEXT NOT NULL UNIQUE,
-            product_typeid INTEGER NOT NULL,
-            run_count INTEGER NOT NULL DEFAULT 1 CHECK (run_count >= 1),
-            runs_per_job INTEGER CHECK (runs_per_job IS NULL OR runs_per_job >= 1),
-            blueprint_bp_typeid INTEGER NOT NULL,
-            blueprint_kind TEXT NOT NULL CHECK (blueprint_kind IN ('bpo', 'bpc', 'reaction')),
-            activity TEXT NOT NULL CHECK (activity IN ('manufacturing', 'reaction')),
-            is_active INTEGER NOT NULL DEFAULT 0,
-            structure_me_bonus_key TEXT NOT NULL DEFAULT 'none',
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-
-    # ==========================================
-    # Стратегия (по typeid, без activity)
-    # ==========================================
-
-    cur.execute("""
-        CREATE TABLE plan_strategy (
-            plan_id INTEGER NOT NULL,
-            typeid INTEGER NOT NULL,
-            produce_self INTEGER NOT NULL DEFAULT 1,
-            PRIMARY KEY (plan_id, typeid),
-            FOREIGN KEY(plan_id) REFERENCES production_plan(id) ON DELETE CASCADE
-        )
-    """)
-
-    # ==========================================
-    # Параметры инвеента (одна на план, только для T2)
-    # ==========================================
-
-    cur.execute("""
-        CREATE TABLE plan_invention (
-            plan_id INTEGER PRIMARY KEY,
-            t1_bp_typeid INTEGER NOT NULL,
-            t1_bpc_runs INTEGER NOT NULL DEFAULT 1 CHECK (t1_bpc_runs >= 1),
-            t1_invention_run_price REAL NOT NULL DEFAULT 0,
-            t2_manufacturing_run_price REAL NOT NULL DEFAULT 0,
-            datacore_a_typeid INTEGER NOT NULL,
-            datacore_a_qty INTEGER NOT NULL,
-            datacore_b_typeid INTEGER NOT NULL,
-            datacore_b_qty INTEGER NOT NULL,
-            decryptor_typeid INTEGER,
-            t2_bp_typeid INTEGER NOT NULL,
-            t2_product_typeid INTEGER NOT NULL,
-            FOREIGN KEY(plan_id) REFERENCES production_plan(id) ON DELETE CASCADE
-        )
-    """)
-
-    # ==========================================
-    # Цены
-    # ==========================================
+    print("🗑️ Market: очистка и пересоздание таблиц цен...")
+    cur.execute("DROP TABLE IF EXISTS price_snapshots")
 
     cur.execute("""
         CREATE TABLE price_snapshots (
@@ -317,35 +379,18 @@ def init_schema() -> None:
         )
     """)
 
-    # ==========================================
-    # Индексы
-    # ==========================================
-
-    # Справочники
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_items_group ON items(group_id)")
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_groups_category ON item_groups(category_id)")
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_systems_region ON solar_systems(region_id)")
-
-    # SDE-чертежи
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_bp_activities ON blueprint_activities(activity)")
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_bp_activities_has_me ON blueprint_activities(activity, has_me)")
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_bp_materials_lookup ON blueprint_materials(blueprint_typeid, activity)")
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_bp_products_lookup ON blueprint_products(activity, product_typeid)")
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_bp_products_bp ON blueprint_products(blueprint_typeid, activity)")
-
-    # Цены
     cur.execute("CREATE INDEX IF NOT EXISTS idx_price_typeid ON price_snapshots(typeid, region_id)")
-
-    # Планы и пользовательские чертежи
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_blueprint_kind ON blueprint(kind)")
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_plan_strategy_typeid ON plan_strategy(typeid)")
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_plan_invention_t2bp ON plan_invention(t2_bp_typeid)")
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_production_plan_active ON production_plan(is_active)")
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_production_plan_product ON production_plan(product_typeid)")
 
     conn.commit()
     conn.close()
-    print(f"✅ Схема БД полностью пересоздана: {DB_PATH}")
+    print(f"✅ Market schema recreated: {MARKET_DB_PATH}")
+
+
+def init_schema() -> None:
+    """Создать все три БД (точка входа; используется тестами)."""
+    init_main_schema()
+    init_sde_schema()
+    init_market_schema()
     print("💡 Теперь запустите:")
     print("   1. scripts/setup_staticdata.py")
     print("   2. scripts/setup_marketdata.py")

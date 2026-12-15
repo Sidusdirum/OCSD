@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Dict, Any, List
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-DB_PATH = BASE_DIR / "data" / "sql" / "Blueprints.sqlite"
+SDE_DB_PATH = BASE_DIR / "data" / "sql" / "SDE.sqlite"
 STATIC_DIR = BASE_DIR / "data" / "static"
 
 TYPES_JSONL = STATIC_DIR / "types.jsonl"
@@ -422,12 +422,12 @@ def main():
     print("🚀 OCSD_Flow: Import Static Data (v4 — с реакциями)")
     print("-" * 60)
 
-    if not DB_PATH.exists():
-        print(f"⚠️ Файл БД не найден: {DB_PATH}")
+    if not SDE_DB_PATH.exists():
+        print(f"⚠️ Файл БД не найден: {SDE_DB_PATH}")
         print("💡 Сначала запустите setup_sql.py, чтобы создать схему!")
         return
 
-    conn = sqlite3.connect(str(DB_PATH))
+    conn = sqlite3.connect(str(SDE_DB_PATH))
     try:
         load_item_categories(conn)
         load_item_groups(conn)

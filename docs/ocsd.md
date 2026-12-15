@@ -13,7 +13,8 @@
 единый источник invention.derive_plan_volume (PlanVolume), общий для
 редактора, profit.py и агрегатора; настройки (налоги, ME-бонусы структур,
 Skills & Implants) и мультипликативная формула шанса инвента приняты на
-живых данных. Статус и план — development.md; следующая фаза — Data-reform.
+живых данных. Фаза Data-reform (разделение единой БД на Main/SDE/Market)
+реализована (код + тесты). Статус и план — development.md.
 
 ## 2. Структура проекта
 
@@ -21,11 +22,11 @@ Skills & Implants) и мультипликативная формула шанс
     ├── main.py                      # Точка входа (PySide6)
     ├── assets/fonts/                # Roboto-Regular.ttf, Roboto-Medium.ttf
     ├── scripts/
-    │   ├── setup_sql.py             # Схема БД (новая модель; decryptors захардкожены)
+    │   ├── setup_sql.py             # Схема трёх БД (Main/SDE/Market; decryptors захардкожены)
     │   ├── setup_staticdata.py      # Загрузка SDE (JSONL → нормализованные таблицы)
     │   ├── setup_marketdata.py      # Загрузка цен Fuzzwork
     │   └── setup_icons.py           # Скачивание иконок EVE
-    ├── tests/                       # pytest: core-модули (133 теста)
+    ├── tests/                       # pytest: core-модули (152 теста + 1 skip)
     │   ├── test_db_manager.py
     │   ├── test_db_manager_step2.py
     │   ├── test_db_manager_step3.py  # update_production_plan
@@ -41,7 +42,8 @@ Skills & Implants) и мультипликативная формула шанс
     │   ├── test_run_model_ceil.py
     │   ├── test_structure_bonus.py
     │   ├── test_esi_client.py
-    │   └── test_debug_console.py
+    │   ├── test_debug_console.py
+    │   └── db_helpers.py            # ATTACH-хелпер (прямые коннекты тестов)
     ├── docs/
     │   ├── development.md           # План разработки (хаб): статус, фазы, Known Issues
     │   ├── ocsd.md                  # Этот файл (архитектура)
@@ -77,11 +79,21 @@ Skills & Implants) и мультипликативная формула шанс
     │   ├── esi/                     # ESI-клиент (async, ETag-кеш)
     │   ├── console_ui/              # Legacy console UI (удаляется на чистке)
     └── data/
-        ├── sql/Blueprints.sqlite    # База данных
+        ├── sql/Main.sqlite          # Пользовательские данные (планы/BPC/настройки)
+        ├── sql/SDE.sqlite           # SDE-справочники (read-only)
+        ├── sql/Market.sqlite        # Снапшоты цен (read-write)
         ├── static/                  # SDE JSONL
         └── icons/
 
 ## 3. Модель данных
+
+Data-reform (фаза 6): данные разнесены по трём БД (data/sql/) — Main.sqlite
+(пользовательские: production_plan, blueprint, plan_strategy, plan_invention,
+run_costs, app_settings, invention_skills), SDE.sqlite (справочники SDE),
+Market.sqlite (price_snapshots). Слой подключения: connect(Main) + ATTACH
+(SDE read-only через URI mode=ro, Market read-write). Имена таблиц между БД
+не коллидируют — запросы и JOIN'ы работают без квалификации. Отсутствующий
+файл БД → FileNotFoundError с подсказкой setup-скрипта.
 
 ### 3.1. Справочники и SDE
 
@@ -538,15 +550,18 @@ tests/test_aggregate_reactions.py.
 
 ## 8. Порядок запуска
 
-    1. python scripts/setup_sql.py          # НОВАЯ схема (старые данные теряются)
-    2. python scripts/setup_staticdata.py
-    3. python scripts/setup_marketdata.py
+    1. python scripts/setup_sql.py          # Пересоздаёт три БД (Main/SDE/Market);
+                                            #   пользовательские данные Main теряются
+    2. python scripts/setup_staticdata.py   # → SDE.sqlite
+    3. python scripts/setup_marketdata.py   # → Market.sqlite
     4. python scripts/setup_icons.py        # опционально
-    5. python -m pytest tests/ -v           # smoke core-логики (~105 тестов)
+    5. python -m pytest tests/ -v           # smoke core-логики (152 теста)
     6. python main.py                       # GUI + отладочная панель
 
-ВАЖНО: setup_sql дропает ВСЕ таблицы (включая справочники/SDE) — после него
-обязательны шаги 2 и 3, иначе поиск «пустой».
+ВАЖНО: setup_sql пересоздаёт ВСЕ три БД — после него обязательны шаги 2 и 3,
+иначе поиск «пустой». Главная ценность разделения: перезапуск
+setup_staticdata / setup_marketdata ОТДЕЛЬНО от setup_sql НЕ трогает
+Main.sqlite — планы / BPC / run_costs / настройки остаются живы.
 
 ## 9. Известные ограничения / Known Issues
 

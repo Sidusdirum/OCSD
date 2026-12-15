@@ -13,16 +13,21 @@ from pathlib import Path
 from typing import List, Tuple
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-DB_PATH = BASE_DIR / "data" / "sql" / "Blueprints.sqlite"
+SQL_DIR = BASE_DIR / "data" / "sql"
+MAIN_DB_PATH = SQL_DIR / "Main.sqlite"
+SDE_DB_PATH = SQL_DIR / "SDE.sqlite"
+MARKET_DB_PATH = SQL_DIR / "Market.sqlite"
 
-# Таблицы, которые показываем по умолчанию
+# Таблицы, которые показываем по умолчанию (Data-reform: user-таблицы в
+# Main, price_snapshots в Market; имена не коллидируют — ATTACH резолвит)
 DEFAULT_TABLES = [
-    "production_scenarios",
-    "user_bpc",
-    "bpc_sources",
-    "scenario_components",
-    "scenario_invention",
-    "price_snapshots"
+    "production_plan",
+    "blueprint",
+    "plan_strategy",
+    "plan_invention",
+    "run_costs",
+    "app_settings",
+    "price_snapshots",
 ]
 
 
@@ -87,12 +92,15 @@ def print_table(conn: sqlite3.Connection, table_name: str, max_rows: int = 50) -
 
 
 def main():
-    if not DB_PATH.exists():
-        print(f"❌ Файл БД не найден: {DB_PATH}")
-        return
+    for path in (MAIN_DB_PATH, SDE_DB_PATH, MARKET_DB_PATH):
+        if not path.exists():
+            print(f"❌ Файл БД не найден: {path}")
+            return
 
-    conn = sqlite3.connect(str(DB_PATH))
+    conn = sqlite3.connect(str(MAIN_DB_PATH))
     conn.row_factory = sqlite3.Row
+    conn.execute("ATTACH DATABASE ? AS sde", (str(SDE_DB_PATH),))
+    conn.execute("ATTACH DATABASE ? AS market", (str(MARKET_DB_PATH),))
 
     try:
         if len(sys.argv) > 1:

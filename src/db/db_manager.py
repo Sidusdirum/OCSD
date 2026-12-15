@@ -7,7 +7,15 @@ from contextlib import contextmanager
 log = logging.getLogger("ocsd.db")
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
-DB_PATH = BASE_DIR / "data" / "sql" / "Blueprints.sqlite"
+SQL_DIR = BASE_DIR / "data" / "sql"
+
+# Data-reform (фаза 6): три БД — пользовательские данные (Main), SDE-
+# справочники (SDE), снапшоты цен (Market). get_connection: connect(Main)
+# + ATTACH(SDE read-only, Market). Имена таблиц между БД не коллидируют,
+# поэтому запросы работают без квалификации.
+MAIN_DB_PATH = SQL_DIR / "Main.sqlite"
+SDE_DB_PATH = SQL_DIR / "SDE.sqlite"
+MARKET_DB_PATH = SQL_DIR / "Market.sqlite"
 
 # Активности (значения хранятся в БД строками)
 ACTIVITY_MANUFACTURING = "manufacturing"
@@ -23,16 +31,46 @@ VALID_PLAN_ACTIVITIES = (ACTIVITY_MANUFACTURING, ACTIVITY_REACTION)
 DEFAULT_LOCATION_KEY = "default"
 
 
+_DB_SETUP_HINTS = {
+    "Main": "scripts/setup_sql.py",
+    "SDE": "scripts/setup_sql.py + scripts/setup_staticdata.py",
+    "Market": "scripts/setup_sql.py + scripts/setup_marketdata.py",
+}
+
+
+def _require_db_files() -> None:
+    """Fail fast, если хотя бы один из трёх файлов БД отсутствует."""
+    for path in (MAIN_DB_PATH, SDE_DB_PATH, MARKET_DB_PATH):
+        if not path.exists():
+            hint = _DB_SETUP_HINTS.get(path.stem, "scripts/setup_sql.py")
+            raise FileNotFoundError(
+                f"Database file not found: {path}. Run {hint} first."
+            )
+
+
+def _attach_readonly(conn: sqlite3.Connection, path: Path, alias: str) -> None:
+    """ATTACH как read-only через URI (file:...?mode=ro). Работает, если
+    главное соединение открыто с uri=True (проверено на sqlite 3.53)."""
+    conn.execute(
+        f"ATTACH DATABASE ? AS {alias}",
+        (path.as_uri() + "?mode=ro",),
+    )
+
+
 @contextmanager
 def get_connection():
     """
     Соединение с БД. После успешного выхода из блока — commit,
     при исключении — откат (закрытие без commit откатывает).
     Явные conn.commit() внутри кода остаются допустимыми (идемпотентны).
+    Три БД: connect(Main) + ATTACH(SDE read-only, Market).
     """
-    conn = sqlite3.connect(str(DB_PATH))
+    _require_db_files()
+    conn = sqlite3.connect(MAIN_DB_PATH.as_uri(), uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    _attach_readonly(conn, SDE_DB_PATH, "sde")
+    conn.execute("ATTACH DATABASE ? AS market", (MARKET_DB_PATH.as_uri(),))
     try:
         yield conn
         conn.commit()
