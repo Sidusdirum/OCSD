@@ -1,10 +1,12 @@
 """Тесты диалога BPC (Global-tree-plus, шаг 3): ключевая логика offscreen.
 
-Сид-мир (как test_blueprint_browser + новый предмет 666):
+Сид-мир (как test_blueprint_browser + новые предметы):
 - 888 ← BP 777 и 778 (manufacturing) — мультипличность;
 - 555 ← BP 900 (reaction);
 - 666 ← BP 850 (manufacturing) — БЕЗ пользовательской записи (чистое
   создание);
+- 999 ← BP 790 (manufacturing) — T2-ПРОДУКТ (инвент-строка 800 → 790);
+  гард: не создаётся как запись BPC;
 - записи: 777 (bpc, me=5, te=2, runs=10, bpc_cost=100), 900 (reaction,
   runs=20);
 - run_costs: 888=123.0 (manufacturing), 555=456.0 (reaction).
@@ -52,10 +54,16 @@ def _seed(db, record_777=True):
     conn.execute(
         "INSERT INTO sde.items "
         "VALUES (666, 'Test New Item', 'Тест Новый', 200)")
+    # T2-продукт 999: BP 790 (manufacturing) — продукт инвент-строки 800
+    conn.execute(
+        "INSERT INTO sde.items "
+        "VALUES (999, 'Test T2 Product', 'Тест Т2 Продукт', 100)")
     conn.execute("INSERT INTO sde.blueprints VALUES (777, 100)")
     conn.execute("INSERT INTO sde.blueprints VALUES (778, 100)")
     conn.execute("INSERT INTO sde.blueprints VALUES (900, 100)")
     conn.execute("INSERT INTO sde.blueprints VALUES (850, 100)")
+    conn.execute("INSERT INTO sde.blueprints VALUES (790, 100)")
+    conn.execute("INSERT INTO sde.blueprints VALUES (800, 100)")
     conn.execute(
         "INSERT INTO sde.blueprint_activities "
         "VALUES (777, 'manufacturing', 100.0, 1)")
@@ -69,6 +77,9 @@ def _seed(db, record_777=True):
         "INSERT INTO sde.blueprint_activities "
         "VALUES (850, 'manufacturing', 100.0, 1)")
     conn.execute(
+        "INSERT INTO sde.blueprint_activities "
+        "VALUES (790, 'manufacturing', 100.0, 1)")
+    conn.execute(
         "INSERT INTO sde.blueprint_products "
         "VALUES (777, 'manufacturing', 888, 20, NULL)")
     conn.execute(
@@ -80,6 +91,13 @@ def _seed(db, record_777=True):
     conn.execute(
         "INSERT INTO sde.blueprint_products "
         "VALUES (850, 'manufacturing', 666, 5, NULL)")
+    conn.execute(
+        "INSERT INTO sde.blueprint_products "
+        "VALUES (790, 'manufacturing', 999, 10, NULL)")
+    # T1 BP 800 из которого инвентится T2 BP 790
+    conn.execute(
+        "INSERT INTO sde.blueprint_products "
+        "VALUES (800, 'invention', 790, 10, 0.34)")
     conn.commit()
     conn.close()
 
@@ -219,3 +237,17 @@ def test_reaction_bpc_cost_hidden(qapp, seeded):
     assert dialog.input_bpc_cost.isHidden()
     assert dialog.lbl_bpc_cost.isHidden()
     assert dialog.lbl_bpc_cost_hint.isHidden()
+
+
+def test_resolve_t2_product_blocked(qapp, seeded):
+    """T2-гард: T2-продукт не создаётся как запись BPC.
+
+    T2 BPC виртуален (производится инвентом внутри плана), поэтому запись
+    на T2-продукт не заводится: резолв блокируется с сообщением.
+    """
+    assert dbm.get_invention_info_for_t2_product(999) is not None
+    dialog = BpcDialog(None, mode="create")
+    result = dialog._resolve_item_selection(999)
+    assert result == "t2_product"
+    assert not dialog.btn_save.isEnabled()
+    assert "invention" in dialog.lbl_warning.text()

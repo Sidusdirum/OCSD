@@ -6,6 +6,9 @@
   концепция «1 БПЦ на предмет»). Блок-сообщение при мультипличности BP
   (find_production_blueprints > 1); если запись на предмет уже существует
   на ДРУГОМ BP — создание блокируется.
+- T2-гард: T2-продукты (есть инвент-источник) исключены из поиска
+  (find_producible_items) и блокируются при резолве — T2 BPC виртуален,
+  производится инвентом внутри плана (16.12.2026).
 - create + предвыбор: product_name + bp_typeid переданы (flow
   scenario_editor).
 - edit: значения предзаполняются из записи (blueprint + run_costs).
@@ -40,6 +43,7 @@ from src.db.db_manager import (
     find_record_for_item,
     get_blueprint_entry,
     get_blueprint_row,
+    get_invention_info_for_t2_product,
     get_item_name,
     get_run_price,
     has_run_price,
@@ -251,6 +255,19 @@ class BpcDialog(QDialog):
         """
         self._warnings = []
         try:
+            # T2-гард: T2-продукты (есть инвент-источник) не являются
+            # кандидатами на запись BPC — T2 BPC виртуален, производится
+            # инвентом внутри плана (16.12.2026). Поиск обычно их не
+            # показывает (find_producible_items исключает); это защитный
+            # гард для прямого пути выбора.
+            if get_invention_info_for_t2_product(typeid) is not None:
+                self._add_warning(
+                    f"{get_item_name(typeid)}: T2 product — produced via "
+                    f"invention (virtual T2 BPC); no BPC record is created "
+                    f"for it.")
+                self._render_warnings(block=True)
+                return "t2_product"
+
             bps = find_production_blueprints(typeid)
             if not bps:
                 self._add_warning(

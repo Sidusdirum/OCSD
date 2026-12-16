@@ -202,13 +202,17 @@ class ScenarioEditorPage(QWidget):
         self.lbl_items_hint.setProperty("class", "HintText")
         form_layout.addWidget(self.lbl_items_hint, 4, 2, 1, 2)
 
-        # Row: Run price (work cost of ONE run)
+        # Row: Run price (work cost of ONE run). T1: поле скрыто — цена рана
+        # есть свойство BPC (run_costs, BpcDialog); отображается только в
+        # T2-режиме («T2 run price»).
         self.lbl_run_price = QLabel("Run price:")
         form_layout.addWidget(self.lbl_run_price, 5, 0)
         self.input_cost = QLineEdit("0.00")
         self.input_cost.setValidator(QDoubleValidator(0.0, 1e15, 2, self))
         form_layout.addWidget(self.input_cost, 5, 1)
         self.input_cost.textChanged.connect(self._trigger_realtime_update)
+        self.lbl_run_price.setVisible(False)
+        self.input_cost.setVisible(False)
 
         # Row: Invention job cost (T2 only; price of ONE invention job)
         self.lbl_inv_run_price = QLabel("Invention run price:")
@@ -416,7 +420,7 @@ class ScenarioEditorPage(QWidget):
         if vol is None:
             return None
         return {
-            "attempts": vol.attempts,
+            "attempts": vol.invention_attempts,
             "chance": vol.success_chance,
             "t2_bpcs": vol.t2_bpcs,
             "virtual": vol.virtual,
@@ -537,6 +541,8 @@ class ScenarioEditorPage(QWidget):
             self.lbl_bpc_field.setText("T1 BPC:")
             self.lbl_run_count.setText("Invention runs:")
             self.lbl_run_price.setText("T2 run price:")
+            self.lbl_run_price.setVisible(True)
+            self.input_cost.setVisible(True)
             self.lbl_inv_run_price.setVisible(True)
             self.input_inv_run_price.setVisible(True)
             self.lbl_form_hint.setText(
@@ -549,11 +555,16 @@ class ScenarioEditorPage(QWidget):
             self.lbl_bpc_field.setText("BPC:")
             self.lbl_run_count.setText("Runs:")
             self.lbl_run_price.setText("Run price:")
+            # T1: цена рана — свойство BPC (run_costs, BpcDialog);
+            # поле в редакторе скрыто (атавизм убран).
+            self.lbl_run_price.setVisible(False)
+            self.input_cost.setVisible(False)
             self.lbl_inv_run_price.setVisible(False)
             self.input_inv_run_price.setVisible(False)
             self.lbl_form_hint.setText(
-                "Runs = number of blueprint passes to run;\n"
-                "Run price = work cost of ONE run (linear with runs)."
+                "Runs = number of blueprint passes to run\n"
+                "(BPC always runs in full launches);\n"
+                "Run price = T1 BPC property (set in the BPC dialog)."
             )
 
     def _update_derived_info(self):
@@ -649,10 +660,12 @@ class ScenarioEditorPage(QWidget):
         for d in list_decryptors():
             self.combo_decryptor.addItem(d['name'], userData=d['typeid'])
 
-        # Default invention job cost: stored job cost of the T1 item
+        # Default invention job cost: run_costs of the T1 item, activity
+        # 'invention' (item property; решение №2).
         t1_item = info.get('t1_product_typeid')
         self.input_inv_run_price.setText(
-            f"{get_run_price(t1_item):.2f}" if t1_item else "0.00"
+            f"{get_run_price(t1_item, activity='invention'):.2f}"
+            if t1_item else "0.00"
         )
 
         skills_pct = float(
@@ -1004,16 +1017,19 @@ class ScenarioEditorPage(QWidget):
             )
             return
 
-        try:
-            run_price = float(self.input_cost.text() or 0.0)
-        except ValueError:
-            QMessageBox.warning(self, "Error", "Check the Run price field.")
-            return
-
         run_count = self._parse_run_count()
 
         try:
             if self._invention:
+                # T2 run price: редактируемое поле (свойство предмета T2-продукта;
+                # на Save пишется в run_costs). T1-режим поля не имеет — цена
+                # рана T1 есть свойство BPC (run_costs, BpcDialog).
+                try:
+                    run_price = float(self.input_cost.text() or 0.0)
+                except ValueError:
+                    QMessageBox.warning(
+                        self, "Error", "Check the Run price field.")
+                    return
                 # --- T2 plan with invention block ---
                 # Run model: run_count = invention runs (attempts);
                 # derive_plan_volume turns them into T2 BPCs.
@@ -1036,9 +1052,6 @@ class ScenarioEditorPage(QWidget):
 
                 inv_params = {
                     "t1_bp_typeid": t1_bp,
-                    "t1_bpc_runs": int(bpc.get('max_runs', 1) or 1),
-                    "t1_invention_run_price": self._parse_inv_run_price(),
-                    "t2_manufacturing_run_price": run_price,
                     "datacore_a_typeid": dc_ids[0],
                     "datacore_a_qty": int(materials[dc_ids[0]]),
                     "datacore_b_typeid": dc_ids[1],
@@ -1047,6 +1060,17 @@ class ScenarioEditorPage(QWidget):
                     "t2_bp_typeid": inv['t2_bp_typeid'],
                     "t2_product_typeid": self.current_product_id,
                 }
+
+                # Run prices = item properties (run_costs, решение №2,
+                # 16.12.2026): T2 manufacturing + invention — редактор
+                # пишет их при Save (зеркало T1-пути); plan_invention
+                # хранит только структурные параметры.
+                set_run_price(self.current_product_id, run_price,
+                              activity="manufacturing")
+                t1_product = inv.get('t1_product_typeid')
+                if t1_product:
+                    set_run_price(t1_product, self._parse_inv_run_price(),
+                                  activity="invention")
 
                 if self.current_scenario_id is None:
                     # New T2 plan: create plan + invention block.
@@ -1093,12 +1117,13 @@ class ScenarioEditorPage(QWidget):
                 QMessageBox.information(self, "Success", message)
 
             elif self.current_scenario_id is None:
+                # T1: run_costs НЕ трогаем — цена рана есть свойство BPC
+                # (run_costs, BpcDialog); план цену не владеет (решение №2).
                 new_id = create_scenario(
                     bp_typeid=self.current_bp_typeid,
                     label=label,
                     run_count=run_count,
                     user_bpc_id=bpc['bp_typeid'],
-                    run_price=run_price,
                 )
                 update_production_plan(
                     new_id,
@@ -1119,10 +1144,9 @@ class ScenarioEditorPage(QWidget):
                 )
             else:
                 # Existing plan: Save must UPDATE, not only create.
-                # - job cost is an item property (run_costs);
-                # - run_count / label are production_plan fields.
-                set_run_price(self.current_product_id, run_price)
-
+                # - цена рана T1 — свойство BPC (run_costs, BpcDialog):
+                #   T1-save её не трогает;
+                # - run_count / label — поля production_plan.
                 update_production_plan(
                     self.current_scenario_id,
                     run_count=run_count,
@@ -1134,7 +1158,7 @@ class ScenarioEditorPage(QWidget):
                     set_component_strategy(self.current_scenario_id, tid, produce)
                 _debug(
                     f"plan #{self.current_scenario_id} updated: "
-                    f"run_count={run_count}, run_price={run_price:.2f}"
+                    f"run_count={run_count}"
                 )
 
                 QMessageBox.information(
@@ -1187,6 +1211,8 @@ class ScenarioEditorPage(QWidget):
             self.lbl_bpc_field.setText("BPC:")
             self.lbl_run_count.setText("Runs:")
             self.lbl_run_price.setText("Run price:")
+            self.lbl_run_price.setVisible(False)
+            self.input_cost.setVisible(False)
             self.lbl_inv_run_price.setVisible(False)
             self.input_inv_run_price.setVisible(False)
             self.input_run_count.setText("1")
@@ -1239,7 +1265,7 @@ class ScenarioEditorPage(QWidget):
             me = vol.me
             total_qty = vol.total_items
             jobs_root = vol.jobs_root
-            attempts = vol.attempts if vol.is_invention else None
+            attempts = vol.invention_attempts if vol.is_invention else None
 
             if total_qty < 1:
                 # Invention produced 0 T2 BPCs - nothing to manufacture
@@ -1269,7 +1295,9 @@ class ScenarioEditorPage(QWidget):
                 product_typeid=bp_row['product_typeid'],
                 scenario_id=self.current_scenario_id,
                 price_mode="default",
-                run_price=cost,   # live override for the ROOT job cost
+                # T2: live override из поля; T1: без override — экономика
+                # берёт цену рана из run_costs (свойство BPC, решение №2).
+                run_price=cost if self._invention else None,
                 user_bpc_id=None if self._invention else self._bpc_data.get('bp_typeid'),
                 bpc_max_runs=runs_per_copy,
                 is_invention_scenario=bool(self._invention),
@@ -1414,23 +1442,19 @@ class ScenarioEditorPage(QWidget):
             self._detect_invention()
 
             if self._invention:
-                # Restore the invention block saved in plan_invention.
+                # Restore the invention block saved in plan_invention
+                # (structural only). Run prices are item properties in
+                # run_costs (решение №2): input_cost is loaded above
+                # (get_run_price(product)); the invention price is loaded
+                # in _detect_invention (run_costs, activity='invention').
                 inv = get_plan_invention(scenario_id)
                 if inv:
-                    # 1) Decryptor
                     dec = inv.get('decryptor_typeid')
                     if dec is not None:
                         for i in range(self.combo_decryptor.count()):
                             if self.combo_decryptor.itemData(i) == dec:
                                 self.combo_decryptor.setCurrentIndex(i)
                                 break
-                    # 2) Invention job cost + T2 job cost
-                    self.input_inv_run_price.setText(
-                        f"{inv.get('t1_invention_run_price', 0.0):.2f}"
-                    )
-                    self.input_cost.setText(
-                        f"{inv.get('t2_manufacturing_run_price', 0.0):.2f}"
-                    )
 
             # The BPC row resolves the single record for the item
             # (1 BPC per item — no selection by runs-per-copy needed).

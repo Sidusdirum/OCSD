@@ -1,5 +1,6 @@
 """Тесты дополнения к Шагу 2: проверка ссылок при удалении чертежа
 и обратный поиск реакция-рецептур."""
+import logging
 import sys
 import sqlite3
 from pathlib import Path
@@ -60,9 +61,7 @@ def test_delete_blueprint_blocked_by_invention(db):
         blueprint_bp_typeid=777, blueprint_kind="bpc", activity="manufacturing",
     )
     dbm.save_plan_invention(plan_id, {
-        "t1_bp_typeid": 500, "t1_bpc_runs": 1,
-        "t1_invention_run_price": 0.0,
-        "t2_manufacturing_run_price": 0.0,
+        "t1_bp_typeid": 500,
         "datacore_a_typeid": 1001, "datacore_a_qty": 10,
         "datacore_b_typeid": 1002, "datacore_b_qty": 5,
         "decryptor_typeid": None,
@@ -105,3 +104,47 @@ def test_reaction_products_empty(db):
     assert dbm.get_reaction_products_for_materials([12345]) == []
     # пустой вход
     assert dbm.get_reaction_products_for_materials([]) == []
+
+
+def test_reaction_products_single_bp_no_warning(db, caplog):
+    """Обычный случай: один reaction-чертёж на продукт — варнинга нет."""
+    _seed_sde(db)
+    with caplog.at_level(logging.WARNING, logger="ocsd.db"):
+        dbm.get_reaction_products_for_materials([333])
+    assert not any("multiple reaction blueprints" in rec.getMessage()
+                   for rec in caplog.records)
+
+
+def test_reaction_products_duplicate_bp_guard(db, caplog):
+    """Гард 3 (Global-tree): два reaction-чертежа на один продукт —
+    детерминированный порядок (первый по blueprint_typeid) + warning."""
+    conn = connect_test_db(db)
+    # BP 900: 111+222 -> 333 (pq 10)
+    conn.execute("INSERT INTO blueprints VALUES (900, 100)")
+    conn.execute("INSERT INTO blueprint_activities VALUES (900, 'reaction', 100.0, 0)")
+    conn.execute("INSERT INTO blueprint_materials VALUES (900, 'reaction', 111, 2.0)")
+    conn.execute("INSERT INTO blueprint_materials VALUES (900, 'reaction', 222, 1.0)")
+    conn.execute("INSERT INTO blueprint_products VALUES (900, 'reaction', 333, 10, NULL)")
+    # BP 901: 444+555 -> 333 (pq 5) — аномалия SDE-данных
+    conn.execute("INSERT INTO blueprints VALUES (901, 100)")
+    conn.execute("INSERT INTO blueprint_activities VALUES (901, 'reaction', 120.0, 0)")
+    conn.execute("INSERT INTO blueprint_materials VALUES (901, 'reaction', 444, 3.0)")
+    conn.execute("INSERT INTO blueprint_materials VALUES (901, 'reaction', 555, 1.0)")
+    conn.execute("INSERT INTO blueprint_products VALUES (901, 'reaction', 333, 5, NULL)")
+    conn.commit()
+    conn.close()
+
+    with caplog.at_level(logging.WARNING, logger="ocsd.db"):
+        results = dbm.get_reaction_products_for_materials([333])
+
+    assert len(results) == 4
+    # детерминированный порядок: blueprint_typeid, затем material_typeid
+    assert [(r["blueprint_typeid"], r["material_typeid"]) for r in results] == [
+        (900, 111), (900, 222), (901, 444), (901, 555),
+    ]
+    # строки каждого BP несут свой выход рецепта
+    assert results[0]["product_quantity"] == 10
+    assert results[2]["product_quantity"] == 5
+    # варнинг об аномалии данных
+    assert any("multiple reaction blueprints produce item 333"
+               in rec.getMessage() for rec in caplog.records)

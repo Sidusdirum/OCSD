@@ -29,7 +29,8 @@ Volume model — SINGLE SOURCE OF TRUTH:
 Invention (T2) volume model (editor-driven):
 - the editor computes invention attempts itself (run_count of T1 BPC jobs ×
   T1 max_runs) and passes invention_total_attempts; cost_bpc =
-  expected_cost × ALL attempts (failed attempts are spent too);
+  attempt_cost × ALL attempts (failed attempts are spent too — the actual
+  spend; expected_cost is the analytical per-BPC metric);
 - without the override, attempts are derived from the production volume:
   ceil(total / virtual_bpc.runs) (legacy behavior, only reached when
   plan_volume is not supplied).
@@ -362,16 +363,17 @@ def calculate_profit(
     if plan_volume is not None:
         jobs_root = plan_volume.jobs_root
 
-    actual_runs_root = jobs_root * eff_bpc_runs   # launch CAPACITY — for bpc_shortage only
-    # Money is LINEAR in runs (run model): cost = run_count * run_price, NOT
-    # jobs*max_runs (capacity). Capacity over-charges when run_count isn't a
-    # multiple of max_runs. run_count = the runs the plan asks for.
+    actual_runs_root = jobs_root * eff_bpc_runs   # launch CAPACITY
+    # Money basis (16.12.2026): money = for the runs ACTUALLY EXECUTED.
+    # The BPC is always run in full launches, so executed = job capacity
+    # (jobs_root * runs_per_job); for T2 manufacturing that is
+    # t2_bpcs * runs_per_copy. Single source: PlanVolume.root_runs when
+    # the authoritative volume is passed; otherwise the same product
+    # jobs_root * eff_bpc_runs (capacity) for legacy paths.
     if plan_volume is not None:
-        money_runs = plan_volume.run_count
-    elif plan is not None and plan.get('run_count'):
-        money_runs = int(plan['run_count'])
+        money_runs = plan_volume.root_runs
     else:
-        money_runs = total_product_qty // max(1, root_pq)
+        money_runs = actual_runs_root
     cost_root = eff_root_run_price * money_runs
 
 
@@ -412,10 +414,22 @@ def calculate_profit(
 
     if eff_is_invention and invention_params:
         try:
+            # Invention run price: live override from the editor
+            # ('t1_invention_run_price' in the invention_params dict) or
+            # the item property run_costs(T1 product, 'invention') —
+            # single source (решение №2, 16.12.2026).
+            inv_run_price = invention_params.get('t1_invention_run_price')
+            if inv_run_price is None:
+                t1_sde = get_blueprint_row(invention_params['t1_bp_typeid'])
+                t1_product = t1_sde['product_typeid'] if t1_sde else None
+                inv_run_price = (
+                    get_run_price(t1_product, activity='invention')
+                    if t1_product else 0.0
+                )
             virtual_bpc = calculate_invention_cost(
                 t1_bp_typeid=invention_params['t1_bp_typeid'],
                 decryptor_typeid=invention_params['decryptor_typeid'],
-                invention_run_price=invention_params['t1_invention_run_price'],
+                invention_run_price=float(inv_run_price),
                 region_id=region_id,
             )
         except ValueError as exc:
@@ -425,7 +439,7 @@ def calculate_profit(
         if virtual_bpc:
             if plan_volume is not None and plan_volume.is_invention:
                 # Authoritative: attempts computed by derive_plan_volume
-                invention_attempts = max(0, int(plan_volume.attempts))
+                invention_attempts = max(0, int(plan_volume.invention_attempts))
             elif invention_total_attempts is not None:
                 # Editor model: attempts are spent up front
                 # (run_count of T1 BPC jobs × T1 max_runs)
@@ -434,13 +448,19 @@ def calculate_profit(
                 # Legacy: how many attempts cover the production volume
                 invention_attempts = math.ceil(total_product_qty / virtual_bpc.runs)
 
-            # ALL attempts are spent, failed ones too
-            cost_bpc = virtual_bpc.expected_cost * invention_attempts
+            # ALL attempts are spent, failed ones too. Money = the ACTUAL
+            # spend: attempt_cost * attempts. (expected_cost is the
+            # analytical per-BPC metric — attempt_cost / chance — NOT the
+            # chargeable amount; charging it per attempt double-counts the
+            # risk factor: spend / chance.)
+            cost_bpc = virtual_bpc.attempt_cost * invention_attempts
             log.info(
                 "report #%s invention: chance=%.4f attempts=%s "
-                "expected_per_attempt=%.2f total_bpc_cost=%.2f",
+                "attempt_cost=%.2f (expected_per_bpc=%.2f) "
+                "total_bpc_cost=%.2f",
                 report_id, virtual_bpc.success_chance, invention_attempts,
-                virtual_bpc.expected_cost, cost_bpc,
+                virtual_bpc.attempt_cost, virtual_bpc.expected_cost,
+                cost_bpc,
             )
     elif eff_bpc_id:
         entry = get_blueprint_entry(eff_bpc_id, 'bpc')

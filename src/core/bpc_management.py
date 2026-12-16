@@ -82,7 +82,7 @@ def get_plan_full(plan_id: int) -> Optional[Dict[str, Any]]:
 def create_scenario(
         bp_typeid: int, label: str, run_count: int,
         user_bpc_id: Optional[int] = None,
-        run_price: float = 0.0,
+        run_price: Optional[float] = None,
 ) -> int:
     """
     Creates a production plan (compat with legacy create_scenario).
@@ -90,9 +90,11 @@ def create_scenario(
 
     Volume model (run-centric):
       - run_count = number of RUNS (the atom of output and money); money is
-        linear in run_count;
+        linear in executed runs;
       - run_price = work cost of ONE run (stored in run_costs as an item
-        property);
+        property) — OPTIONAL: None means "the plan does not own the price"
+        (the canonical editor is the BPC dialog; the T1 plan save passes
+        None so run_costs is never overwritten by the plan flow);
       - BPC copy params (me/te/max_runs/bpc_cost) belong to the blueprint
         entry and are never overwritten here (a copy is created only when
         missing).
@@ -112,7 +114,9 @@ def create_scenario(
         )
 
     # Job cost: property of the item's job (one full job = one BPC launch).
-    set_run_price(product_typeid, run_price)
+    # None = the plan does not own the price (BPC dialog is canonical).
+    if run_price is not None:
+        set_run_price(product_typeid, run_price)
 
     try:
         return create_production_plan(

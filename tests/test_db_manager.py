@@ -127,9 +127,7 @@ def test_plan_lifecycle_and_cascade(db):
     assert dbm.get_plan_strategy(plan_id) == {111: True, 222: False}
 
     dbm.save_plan_invention(plan_id, {
-        "t1_bp_typeid": 10, "t1_bpc_runs": 10,
-        "t1_invention_run_price": 5.0,
-        "t2_manufacturing_run_price": 3.0,
+        "t1_bp_typeid": 10,
         "datacore_a_typeid": 1001, "datacore_a_qty": 100,
         "datacore_b_typeid": 1002, "datacore_b_qty": 50,
         "decryptor_typeid": 34201,

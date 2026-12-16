@@ -37,7 +37,49 @@
   BPC в редакторе → строка записи, legacy-BPC read API удалён; финальные
   правки: имя плана автоподставляется из имени предмета (редактируемо),
   «Include in pool» по умолчанию включён. Живая верификация пройдена.
-- Тесты: 167 passed + 1 skip (ESI-интеграционный, скипается без secrets).
+- Гарды Global-tree (16.12.2026): ① ME/TE только у manufacturing — сырьё
+  реакций ME не уменьшается, закрыт (домен-решение); ③ несколько reaction-BP
+  на один продукт — починен на уровне проверки данных (ORDER BY + warning в
+  get_reaction_products_for_materials); ② рассинхрон множителя джобов
+  profit↔aggregate — закрыт архитектурным фиксом (см. ниже).
+- Починен баг объёма (16.12.2026): выпуск/выручка считаются от полной
+  ёмкости джобов (БПЦ всегда крутится полными ранами) — PlanVolume T1:
+  total_items = jobs_root × runs_per_job × pq; материалы уже были на
+  ёмкости (верно).
+- Архитектурный фикс (16.12.2026, Scenario editor T1/T2) — закрывает хвост
+  KI #15, #19 и гард ②: ① деньги invention = attempt_cost × attempts
+  (реальные траты; expected_cost — аналитическая метрика «за один BPC»,
+  старая формула expected_cost × attempts двойным счётом брала риск:
+  траты / chance); ② базис денег = фактически выполненные раны:
+  PlanVolume.root_runs = jobs_root × runs_per_job (T1 = ёмкость джобов;
+  T2 = t2_bpcs × runs_per_copy); profit и jobs-группа пула берут money_runs
+  оттуда; ③ цены ранов = свойства предмета в run_costs (решение №2):
+  T2-save пишет run_costs(T2-продукт, 'manufacturing') + run_costs(T1-продукт,
+  'invention') (активность оживает), пул читает оттуда же; из plan_invention
+  удалены t1_invention_run_price / t2_manufacturing_run_price / t1_bpc_runs —
+  нужен пересоздание Main.sqlite; ④ PlanVolume.attempts → invention_attempts
+  (и в PoolInvention).
+- Поле «Run price» в T1 — атавизм, убрано (16.12.2026): цена рана T1 есть
+  свойство BPC (run_costs, задаётся в BpcDialog); поле в редакторе скрыто в
+  T1-режиме, экономика читает run_costs (без override), T1-save не трогает
+  run_costs (create_scenario: run_price=None → пропуск записи). Поле
+  «T2 run price» оставлено (редактор свойства run_costs(T2-продукт),
+  синхронизируется на Save); «Invention run price» — единственный редактор
+  run_costs(T1-продукт, 'invention').
+- T2-гард в браузере BPC (16.12.2026): запись на T2-продукт (есть
+  инвент-источник) не создаётся — T2 BPC виртуален (производится инвентом в
+  плане). find_producible_items исключает их (NOT EXISTS в поиске);
+  BpcDialog._resolve_item_selection — защитный блок с сообщением. Тесты:
+  test_find_producible_items_excludes_t2, test_resolve_t2_product_blocked.
+- Overview согласован с новой моделью (16.12.2026): публичный
+  resolve_plan_volume(plan) — единый резолв объёма плана (_plan_context
+  ужат до него); PoolInvention.expected_cost → invention_cost (реальные
+  траты инвента, не «expected»); карточка инвеента: «invention runs /
+  invention cost»; строки планов: Qty/ME/BPC Runs из PlanVolume (T2 —
+  параметры виртуального BPC; невычислимый инвент → «—»). Legacy-формула
+  _derive_volume осталась только для console_ui (слой на удалении).
+  Тесты: test_resolve_plan_volume_t1 / _t2 / _t2_uncomputable.
+- Тесты: 177 passed + 1 skip (ESI-интеграционный, скипается без secrets).
 - Следующая фаза: **Global-tree** (детали — `7_Global_tree.md`).
 
 ## 2. Как работаем (процесс)
@@ -104,15 +146,20 @@ Global-tree.
    схемы; потребители вычисляют объём ТОЛЬКО через единый источник
    invention.derive_plan_volume → PlanVolume. Самостоятельный пересчёт
    в потребителях запрещён — это гарантирует совпадение «редактор ↔
-   овервью».
+   овервью». Выпуск (total_items) — полная ёмкость джобов:
+   jobs × runs_per_job × pq (БПЦ всегда крутится полными ранами,
+   16.12.2026).
 2. run_price = цена ОДНОГО рана активности (run_costs keyed by
    (typeid, activity, location_key)); деньги линейны по ранам, запуск на
    деньги не влияет. Цена привязана к предмету (рецепту), а не к копии
-   и не к плану — удаление плана не теряет цену (SCC-ready).
+   и не к плану — удаление плана не теряет цену (SCC-ready). T2-цены
+   унифицированы здесь 16.12.2026: активность 'invention' оживает,
+   plan_invention цены больше не хранит.
 3. Инвент — параметр плана (plan_invention), НЕ узел дерева. T2 объём =
    полный выпуск: t2_bpcs = floor(attempts × chance) — консервативно;
    attempts = run_count (ран invent = 1 попытка); платятся ВСЕ попытки,
-   включая сгоревшие.
+   включая сгоревшие (16.12.2026: cost_bpc = attempt_cost × attempts —
+   реальные траты; expected_cost — аналитическая метрика «за один BPC»).
 4. Формула шанса инвента — мультипликативная: base × (1 + skills_bonus)
    × dec_multiplier (живая сверка 73.1%). Таблица invention_skills НЕ
    читается (защита от двойного счёта) — будущая детализация; явный
@@ -140,6 +187,10 @@ Global-tree.
 12. Одна версия BPC/BPO/reaction на (bp_typeid, kind); параметры копии
     (me, te, max_runs, bpc_cost) — свойства записи blueprint, код планов
     их не перезаписывает.
+13. T2-гард (16.12.2026): запись BPC на T2-продукт (есть инвент-источник)
+    не создаётся — T2 BPC виртуален, производится инвентом внутри плана.
+    find_producible_items исключает их (NOT EXISTS); BpcDialog — защитный
+    блок при резолве.
 
 ## 5. Known Issues / грабли (важно!)
 
@@ -170,16 +221,22 @@ Global-tree.
     новая per-node модель; слой удалится на чистке.
 13. При расхождении кода и теста сверяться с доками/эталоном, а не
     «подгонять» код под устаревший тест.
-14. Гарды реакций (чинить сразу при находках): реакция-узел наследует
-    has_me родителя (не жёсткий 0); рассинхрон множителя джобов между
-    profit и aggregate; при нескольких BP на реакцию молча берётся
-    reactions[0] — нужен явный выбор рецепта.
-15. Материалы на полные запуски vs выручка на фактические раны: при
-    run_count, не кратном max_runs, материалы идут на ёмкость
-    (jobs × max_runs), а выпуск/выручка — на фактические run_count × pq
-    (пример: 45/20 → материалы на 60 ранов, выручка с 45). Пока НЕ
-    критично; фикс позже: свести материалы к фактическому выпуску или
-    учитывать surplus (склад, Global-tree).
+14. Гарды реакций (статус 16.12.2026): ① ME/TE только у manufacturing —
+    сырьё реакций ME не уменьшается, код верен, гард закрыт; ② рассинхрон
+    множителя джобов между profit и aggregate — закрыт архитектурным фиксом
+    (16.12.2026): базис денег = выполненные раны (PlanVolume.root_runs),
+    цены ранов — свойства предмета в run_costs, profit и jobs-группа из
+    одного источника; ③ несколько reaction-BP на продукт — починен на уровне
+    проверки данных: ORDER BY blueprint_typeid + warning при мультипличности
+    в get_reaction_products_for_materials; явный выбор рецепта не нужен —
+    «1 БПЦ на предмет» принудительно в BpcDialog.
+15. Материалы на полные запуски vs выручка на фактические раны — РЕШЕНО
+    (16.12.2026, домен-решение пользователя): БПЦ всегда крутится полными
+    ранами, базис один — полная ёмкость джобов. Материалы уже считались от
+    ёмкости (верно); выпуск/выручка починены в PlanVolume (T1: total_items
+    = jobs_root × runs_per_job × pq вместо run_count × pq; тест
+    test_t1_full_launch_capacity_output). Родственный хвост (базис корневых
+    денег и jobs-группа пула) — закрыт архитектурным фиксом 16.12.2026 (п.19).
 16. ATTACH read-only (SDE) через URI `file:...?mode=ro` работает только если
     главное соединение открыто с `uri=True`; иначе SQLite трактует URI как
     литеральный путь (и создаёт мусорный файл). Отсутствующий файл БД →
@@ -200,10 +257,18 @@ Global-tree.
     _blueprint_label → публичный blueprint_label. Plan-CRUD compat
     (bpc_management: create_scenario / get_scenario_by_id / strategy /
     delete_plan) остаётся до чистки после Global-tree.
+19. Базис корневых денег (cost_runs) — РЕШЕНО (архитектурный фикс
+    16.12.2026): деньги = за ФАКТИЧЕСКИ ВЫПОЛНЕННЫЕ раны. Единый источник —
+    PlanVolume.root_runs = jobs_root × runs_per_job (T1 = ёмкость джобов;
+    T2 manufacturing = t2_bpcs × runs_per_copy); profit (money_runs) и
+    jobs-группа пула (aggregate._root_jobs) берут money_runs оттуда.
+    Старый базис run_count недозачитывал против ёмкости; тест
+    test_profit_money_linear_in_runs_not_capacity заменён на
+    test_profit_money_in_executed_runs_capacity.
 
 ## 6. Тесты
 
-`python -m pytest tests/ -v` — ожидается всё зелёное (сейчас 152 passed +
+`python -m pytest tests/ -v` — ожидается всё зелёное (сейчас 177 passed +
 1 skip). Общая фикстура `db` (три временные БД Main/SDE/Market) — в
 `conftest.py`; прямой коннект к тестовой БД — `tests/db_helpers.py::
 connect_test_db` (Main + ATTACH SDE/Market, unqualified-запросы работают

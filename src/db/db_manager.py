@@ -326,6 +326,30 @@ def list_decryptors() -> List[Dict[str, Any]]:
 # 3.5 Реакции (SDE, activity='reaction')
 # ==========================================
 
+def _warn_duplicate_reaction_blueprints(
+        rows: List[Dict[str, Any]],
+) -> None:
+    """
+    Гард данных (Global-tree, гард 3): продукт реакции должен производиться
+    РОВНО ОДНИМ reaction-чертежом. Несколько РАЗНЫХ чертежей на один продукт
+    — аномалия SDE-данных: логируем warning (вызывающий код детерминированно
+    берёт первый по blueprint_typeid). На живых данных не должно встречаться;
+    это уровень проверки данных, а не выбор рецепта в UI.
+    """
+    bps_by_product: Dict[int, set] = {}
+    for r in rows:
+        bps_by_product.setdefault(r["product_typeid"], set()).add(
+            r["blueprint_typeid"])
+    for product_tid in sorted(bps_by_product):
+        bps = bps_by_product[product_tid]
+        if len(bps) > 1:
+            log.warning(
+                "multiple reaction blueprints produce item %s: %s - using "
+                "the first by blueprint_typeid; check SDE data",
+                product_tid, sorted(bps),
+            )
+
+
 def get_reaction_products_for_materials(
         material_typeids: List[int],
 ) -> List[Dict[str, Any]]:
@@ -343,6 +367,11 @@ def get_reaction_products_for_materials(
     Нужно tree_builder'у (шаг 4): материал без manufacturing-чертежа
     может получаться реакцией — узел становится activity='reaction',
     его дети — сырьё рецепта (закупаемое).
+
+    Порядок строк детерминирован (ORDER BY blueprint_typeid,
+    material_typeid): при нескольких reaction-чертежах на один продукт
+    вызывающий код берёт первый по blueprint_typeid, а здесь логируется
+    warning (гард данных, Global-tree).
     """
     if not material_typeids:
         return []
@@ -364,8 +393,12 @@ def get_reaction_products_for_materials(
                AND m.activity = 'reaction'
             WHERE p.activity = 'reaction'
               AND p.product_typeid IN ({placeholders})
+            ORDER BY p.blueprint_typeid, m.material_typeid
         """, material_typeids).fetchall()
-        return [dict(r) for r in rows]
+        result = [dict(r) for r in rows]
+
+    _warn_duplicate_reaction_blueprints(result)
+    return result
 
 
 # ==========================================
@@ -872,6 +905,10 @@ def find_producible_items(search_text: str, limit: int = 20) -> List[Dict[str, A
     Для поиска предмета в диалоге «Добавить BPC». При нескольких BP на
     предмет — несколько строк (по одной на BP); мультипличность в диалоге
     проверяется через find_production_blueprints.
+
+    T2-продукты ИСКЛЮЧЕНЫ (гард, 16.12.2026): предмет, чей manufacturing-
+    чертёж является продуктом инвент-строки, не является кандидатом на
+    запись BPC — T2 BPC виртуален, производится инвентом внутри плана.
     """
     search = f"%{search_text.lower()}%"
     with get_connection() as conn:
@@ -883,6 +920,11 @@ def find_producible_items(search_text: str, limit: int = 20) -> List[Dict[str, A
             WHERE bp.activity IN ('manufacturing', 'reaction')
               AND (LOWER(COALESCE(i.name_en, '')) LIKE ?
                    OR LOWER(COALESCE(i.name_ru, '')) LIKE ?)
+              AND NOT EXISTS (
+                  SELECT 1 FROM blueprint_products inv
+                  WHERE inv.activity = 'invention'
+                    AND inv.product_typeid = bp.blueprint_typeid
+              )
             ORDER BY i.typeid, bp.activity, bp.blueprint_typeid
             LIMIT ?
         """, (search, search, limit)).fetchall()
@@ -1157,38 +1199,36 @@ def clear_plan_strategy(plan_id: int) -> None:
 
 def save_plan_invention(plan_id: int, params: Dict[str, Any]) -> None:
     """
-    Сохраняет/обновляет параметры инвеента для плана.
+    Сохраняет/обновляет СТРУКТУРНЫЕ параметры инвеента для плана.
     params должен содержать ключи:
-      t1_bp_typeid, t1_bpc_runs, t1_invention_run_price,
-      t2_manufacturing_run_price, datacore_a_typeid, datacore_a_qty,
+      t1_bp_typeid, datacore_a_typeid, datacore_a_qty,
       datacore_b_typeid, datacore_b_qty, decryptor_typeid (Optional),
       t2_bp_typeid, t2_product_typeid
+
+    ЦЕН ранов здесь НЕ живут (решение №2, 16.12.2026): цена инвент-рана —
+    свойство предмета run_costs(typeid=T1-продукт, activity='invention'),
+    цена T2-manufacturing рана — run_costs(typeid=T2-продукт,
+    activity='manufacturing'). Поля t1_bpc_runs / t1_invention_run_price /
+    t2_manufacturing_run_price удалены из схемы (write-only / дубли).
     """
     required = {
-        "t1_bp_typeid", "t1_bpc_runs", "t1_invention_run_price",
-        "t2_manufacturing_run_price", "datacore_a_typeid", "datacore_a_qty",
+        "t1_bp_typeid", "datacore_a_typeid", "datacore_a_qty",
         "datacore_b_typeid", "datacore_b_qty", "t2_bp_typeid", "t2_product_typeid",
     }
     missing = required - set(params.keys())
     if missing:
         raise ValueError(f"Отсутствуют параметры инвеента: {missing}")
-    if params["t1_bpc_runs"] < 1:
-        raise ValueError("t1_bpc_runs must be >= 1")
 
     with get_connection() as conn:
         conn.execute("""
             INSERT INTO plan_invention (
-                plan_id, t1_bp_typeid, t1_bpc_runs,
-                t1_invention_run_price, t2_manufacturing_run_price,
+                plan_id, t1_bp_typeid,
                 datacore_a_typeid, datacore_a_qty,
                 datacore_b_typeid, datacore_b_qty,
                 decryptor_typeid, t2_bp_typeid, t2_product_typeid
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(plan_id) DO UPDATE SET
                 t1_bp_typeid = excluded.t1_bp_typeid,
-                t1_bpc_runs = excluded.t1_bpc_runs,
-                t1_invention_run_price = excluded.t1_invention_run_price,
-                t2_manufacturing_run_price = excluded.t2_manufacturing_run_price,
                 datacore_a_typeid = excluded.datacore_a_typeid,
                 datacore_a_qty = excluded.datacore_a_qty,
                 datacore_b_typeid = excluded.datacore_b_typeid,
@@ -1199,9 +1239,6 @@ def save_plan_invention(plan_id: int, params: Dict[str, Any]) -> None:
         """, (
             plan_id,
             params["t1_bp_typeid"],
-            params["t1_bpc_runs"],
-            params["t1_invention_run_price"],
-            params["t2_manufacturing_run_price"],
             params["datacore_a_typeid"],
             params["datacore_a_qty"],
             params["datacore_b_typeid"],

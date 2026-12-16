@@ -17,8 +17,8 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QCursor
 
 from src.core.bpc_management import group_scenarios_by_product
-from src.core.aggregate import aggregate_active_plans
-from src.db.db_manager import get_item_name
+from src.core.aggregate import aggregate_active_plans, resolve_plan_volume
+from src.db.db_manager import get_item_name, get_production_plan
 from src.gui.theme import PALETTE
 
 log = logging.getLogger("ocsd.gui.overview")
@@ -212,8 +212,8 @@ class OverviewPage(QWidget):
                 else "Unknown BP"
             )
             head = QLabel(
-                f"{bp_name} — attempts: {inv.attempts:,} | "
-                f"expected: {_isk(inv.expected_cost)}"
+                f"{bp_name} — invention runs: {inv.invention_attempts:,} | "
+                f"invention cost: {_isk(inv.invention_cost)}"
             )
             head.setStyleSheet(
                 f"color: {PALETTE['TextHeader']}; font-size: 10pt; "
@@ -295,10 +295,22 @@ class OverviewPage(QWidget):
                 color = _POS if report.profit >= 0 else _NEG
                 profit_str = f" | Profit: {_isk(report.profit)}"
 
+        # Production volume = single source (resolve_plan_volume ->
+        # derive_plan_volume): те же числа, что в редакторе. T2: параметры
+        # виртуального BPC (ME/runs из инвента); None -> «—».
+        plan_row = get_production_plan(s['id'])
+        vol = resolve_plan_volume(plan_row) if plan_row else None
+        if vol is not None:
+            qty_str = f"{vol.total_items:,}"
+            me_str = f"{vol.me}%"
+            runs_str = str(vol.runs_per_copy)
+        else:
+            qty_str = me_str = runs_str = "—"
+
         info_text = (
-            f"{is_active} | Status: {status} | ME: {s['me']}% | "
-            f"Qty: {s['total_product_qty']} | "
-            f"BPC Runs: {s['bpc_max_runs']} | "
+            f"{is_active} | Status: {status} | ME: {me_str} | "
+            f"Qty: {qty_str} | "
+            f"BPC Runs: {runs_str} | "
             f"Type: {type_str}{profit_str}"
         )
         lbl_info = QLabel(info_text)

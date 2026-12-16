@@ -32,7 +32,7 @@ unchanged until run costs are configured.
 import logging
 import math
 from dataclasses import dataclass, field
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 
 from src.db.db_manager import (
     get_pool_plans,
@@ -48,7 +48,11 @@ from src.db.db_manager import (
 from src.db.market import DEFAULT_REGION_ID, get_prices_bulk
 from src.core.tree_builder import build_scenario_tree
 from src.core.profit import calculate_profit, ProfitReport
-from src.core.invention import calculate_invention_cost, derive_plan_volume
+from src.core.invention import (
+    calculate_invention_cost,
+    derive_plan_volume,
+    PlanVolume,
+)
 
 log = logging.getLogger("ocsd.core.aggregate")
 
@@ -65,8 +69,9 @@ class PoolPurchase:
 @dataclass
 class PoolInvention:
     t2_bp_typeid: int
-    attempts: int = 0
-    expected_cost: float = 0.0
+    invention_attempts: int = 0
+    # Charged invention money (attempt_cost * attempts per plan, summed).
+    invention_cost: float = 0.0
     # {datacore_typeid: total_qty} across all invention attempts in the pool
     datacores: Dict[int, int] = field(default_factory=dict)
 
@@ -107,50 +112,70 @@ class PoolReport:
 # Internal helpers
 # ==========================================
 
-def _plan_context(plan: Dict[str, Any], region_id: int) -> Dict[str, Any]:
+def resolve_plan_volume(
+        plan: Dict[str, Any],
+        region_id: int = DEFAULT_REGION_ID,
+) -> Optional[PlanVolume]:
     """
-    Resolved context of one plan via derive_plan_volume (single source).
+    PlanVolume of one plan row (single source: derive_plan_volume).
 
-    Returns keys: entry, sde, pq, run_count, volume (PlanVolume or None),
-    invention, virtual. volume is None when a T2 plan's invention cannot
-    be computed (no virtual T2 BPC).
+    T1: copy parameters come from the blueprint entry (max_runs / me).
+    T2: a virtual T2 BPC via calculate_invention_cost — the invention run
+    price is an item property (run_costs(T1 product, 'invention')).
+    Returns None when the plan's invention cannot be computed (no T1
+    record / chance <= 0) — callers skip such plans.
     """
-    entry = get_blueprint_entry(plan['blueprint_bp_typeid'], plan['blueprint_kind'])
+    entry = get_blueprint_entry(
+        plan['blueprint_bp_typeid'], plan['blueprint_kind'])
     sde = get_blueprint_row(plan['blueprint_bp_typeid'], plan['activity'])
     pq = (sde['product_quantity'] or 1) if sde else 1
     run_count = plan.get('run_count', 1) or 1
 
     inv = get_plan_invention(plan['id'])
     if inv is not None:
-        virtual = None
         try:
+            # Invention run price = item property (run_costs, activity
+            # 'invention') of the T1 product — single source, the same way
+            # manufacturing prices live in run_costs (16.12.2026).
+            t1_sde = get_blueprint_row(inv['t1_bp_typeid'])
+            t1_product = t1_sde['product_typeid'] if t1_sde else None
+            inv_run_price = (
+                get_run_price(t1_product, activity='invention')
+                if t1_product else 0.0
+            )
             virtual = calculate_invention_cost(
                 t1_bp_typeid=inv['t1_bp_typeid'],
                 decryptor_typeid=inv.get('decryptor_typeid'),
-                invention_run_price=inv.get('t1_invention_run_price', 0.0),
+                invention_run_price=inv_run_price,
                 region_id=region_id,
             )
         except ValueError as exc:
-            log.warning("plan #%s: invention not computable: %s", plan['id'], exc)
+            log.warning("plan #%s: invention not computable: %s",
+                        plan['id'], exc)
+            virtual = None
         if virtual is None:
-            return {
-                "entry": entry, "sde": sde, "pq": pq, "run_count": run_count,
-                "volume": None, "invention": inv, "virtual": None,
-            }
-        volume = derive_plan_volume(
+            return None
+        return derive_plan_volume(
             run_count=run_count, product_quantity=pq, virtual=virtual,
         )
-    else:
-        volume = derive_plan_volume(
-            run_count=run_count, product_quantity=pq,
-            bpc_max_runs=(entry['max_runs'] if entry else 1),
-            bpc_me=(entry['me'] if entry else 0),
-        )
-        virtual = None
 
+    return derive_plan_volume(
+        run_count=run_count, product_quantity=pq,
+        bpc_max_runs=(entry['max_runs'] if entry else 1),
+        bpc_me=(entry['me'] if entry else 0),
+    )
+
+
+def _plan_context(plan: Dict[str, Any], region_id: int) -> Dict[str, Any]:
+    """
+    Resolved context of one plan for the aggregation loop.
+
+    Returns keys: volume (PlanVolume or None — the single source,
+    resolve_plan_volume) and invention (plan_invention row or None).
+    """
     return {
-        "entry": entry, "sde": sde, "pq": pq, "run_count": run_count,
-        "volume": volume, "invention": inv, "virtual": virtual,
+        "volume": resolve_plan_volume(plan, region_id),
+        "invention": get_plan_invention(plan['id']),
     }
 
 
@@ -174,18 +199,15 @@ def _build_plan_tree(plan: Dict[str, Any], ctx: Dict[str, Any], region_id: int):
 def _root_jobs(plan: Dict[str, Any], ctx: Dict[str, Any]) -> tuple:
     """
     Root runs and cost for the plan's activity.
-    Run-centric: T1 runs = the plan's run_count; T2 manufacturing runs =
-    invented T2 BPCs * virtual runs per BPC. Run price is a property of the
-    produced item (run_costs).
+    Money basis (16.12.2026): runs = ACTUALLY EXECUTED = PlanVolume.root_runs
+    (T1: full job capacity; T2 manufacturing: t2_bpcs * runs_per_copy).
+    Run price is a property of the produced item (run_costs).
     Returns (activity, runs, cost).
     """
     vol = ctx['volume']
     run_price = get_run_price(plan['product_typeid'])
-    if vol.is_invention:
-        runs = vol.t2_bpcs * vol.runs_per_copy
-    else:
-        runs = vol.run_count
-    # Run-model money: cost = runs * run_price (linear per run, not per job).
+    runs = vol.root_runs
+    # Run-model money: cost = runs * run_price (linear per executed run).
     return plan['activity'], runs, run_price * runs
 
 
@@ -292,8 +314,10 @@ def _walk_reaction_nodes(
 def _reaction_recipe(product_tid: int):
     """
     Recipe that PRODUCES product_tid (same lookup as tree_builder:
-    get_reaction_products_for_materials; with several recipes the first
-    one is picked — known guard, refactoring.md section 5).
+    get_reaction_products_for_materials). Rows are deterministic (ORDER BY
+    blueprint_typeid); if several reaction blueprints produce the item, the
+    first by blueprint_typeid is picked and db_manager logs a warning (data
+    guard, Global-tree guard 3).
 
     Returns (recipe_bp, product_quantity, {raw_typeid: qty_per_bp}) or None.
     """
@@ -464,18 +488,18 @@ def aggregate_active_plans(
         # --- inventions (+ their inputs as purchases) ---
         if vol.is_invention and ctx['invention']:
             inv = ctx['invention']
-            attempts = vol.attempts
+            invention_attempts = vol.invention_attempts
             t2bp = inv.get('t2_bp_typeid') or 0
             agg = pool.inventions.setdefault(t2bp, PoolInvention(t2_bp_typeid=t2bp))
-            agg.attempts += attempts
-            agg.expected_cost += report.invention_cost
+            agg.invention_attempts += invention_attempts
+            agg.invention_cost += report.invention_cost
             agg.datacores[inv['datacore_a_typeid']] = (
                     agg.datacores.get(inv['datacore_a_typeid'], 0)
-                    + int(inv['datacore_a_qty']) * attempts)
+                    + int(inv['datacore_a_qty']) * invention_attempts)
             agg.datacores[inv['datacore_b_typeid']] = (
                     agg.datacores.get(inv['datacore_b_typeid'], 0)
-                    + int(inv['datacore_b_qty']) * attempts)
-            _add_invention_purchases(pool, inv, attempts, region_id)
+                    + int(inv['datacore_b_qty']) * invention_attempts)
+            _add_invention_purchases(pool, inv, invention_attempts, region_id)
 
         # --- jobs (root + produced nodes) ---
         activity, root_runs, root_cost = _root_jobs(plan, ctx)

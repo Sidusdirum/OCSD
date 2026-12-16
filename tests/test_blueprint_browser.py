@@ -1,6 +1,7 @@
 """Тесты слоя запросов браузера Blueprints (Global-tree-plus, шаг 1).
 
-Сид-мир: категория Ships (888 ← BP 777 и 778 — мультипличность),
+Сид-мир: категория Ships (888 ← BP 777 и 778 — мультипличность;
+999 ← BP 790 — T2-продукт, инвент-строка 800 → 790),
 Advanced components (555 ← реакция BP 900; 111 — только материал).
 Пользовательские записи: 777 (bpc, me=5), 900 (reaction).
 run_costs: 888 = 123.0 (manufacturing), 555 = 456.0 (reaction).
@@ -32,10 +33,16 @@ def _seed(db) -> None:
     conn.execute(
         "INSERT INTO sde.items "
         "VALUES (555, 'Test Reaction Product', 'Тест Реакт', 200)")
+    # T2-продукт 999: BP 790 (manufacturing) — продукт инвент-строки 800
+    conn.execute(
+        "INSERT INTO sde.items "
+        "VALUES (999, 'Test T2 Product', 'Тест Т2 Продукт', 100)")
     # SDE-чертежи: 777 и 778 производят 888 (мультипличность), 900 — реакция
     conn.execute("INSERT INTO sde.blueprints VALUES (777, 100)")
     conn.execute("INSERT INTO sde.blueprints VALUES (778, 100)")
     conn.execute("INSERT INTO sde.blueprints VALUES (900, 100)")
+    conn.execute("INSERT INTO sde.blueprints VALUES (790, 100)")
+    conn.execute("INSERT INTO sde.blueprints VALUES (800, 100)")
     conn.execute(
         "INSERT INTO sde.blueprint_activities VALUES (777, 'manufacturing', 100.0, 1)")
     conn.execute(
@@ -43,11 +50,19 @@ def _seed(db) -> None:
     conn.execute(
         "INSERT INTO sde.blueprint_activities VALUES (900, 'reaction', 0.0, 0)")
     conn.execute(
+        "INSERT INTO sde.blueprint_activities VALUES (790, 'manufacturing', 100.0, 1)")
+    conn.execute(
         "INSERT INTO sde.blueprint_products VALUES (777, 'manufacturing', 888, 20, NULL)")
     conn.execute(
         "INSERT INTO sde.blueprint_products VALUES (778, 'manufacturing', 888, 20, NULL)")
     conn.execute(
         "INSERT INTO sde.blueprint_products VALUES (900, 'reaction', 555, 3, NULL)")
+    conn.execute(
+        "INSERT INTO sde.blueprint_products VALUES (790, 'manufacturing', 999, 10, NULL)")
+    # T1 BP 800 из которого инвентится T2 BP 790
+    conn.execute(
+        "INSERT INTO sde.blueprint_products "
+        "VALUES (800, 'invention', 790, 10, 0.34)")
     conn.execute(
         "INSERT INTO sde.blueprint_materials VALUES (777, 'manufacturing', 111, 5.0)")
     conn.commit()
@@ -146,11 +161,27 @@ def test_find_production_blueprints_multiplicity(seeded):
 def test_find_producible_items_search(seeded):
     rows = dbm.find_producible_items("Test")
     typeids = {r["typeid"] for r in rows}
-    assert typeids == {888, 555}  # 111 — не продукт
+    assert typeids == {888, 555}  # 111 — не продукт; 999 — T2 (гард)
     # 888: две строки (два BP — мультипличность видна в поиске)
     rows_888 = [r for r in rows if r["typeid"] == 888]
     assert len(rows_888) == 2
     assert dbm.find_producible_items("zzz_nothing") == []
+
+
+def test_find_producible_items_excludes_t2(seeded):
+    """T2-гард (16.12.2026): T2-продукт не показывается в поиске BPC.
+
+    999 — T2-продукт: BP 790 (manufacturing) является продуктом
+    инвент-строки 800. T2 BPC виртуален (производится инвентом внутри
+    плана) — запись BPC на него не заводится.
+    """
+    assert dbm.get_invention_info_for_t2_product(999) is not None
+    rows = dbm.find_producible_items("Test")
+    typeids = {r["typeid"] for r in rows}
+    assert 999 not in typeids
+    # T1-продукты и реакции ищутся как обычно
+    assert 888 in typeids
+    assert 555 in typeids
 
 
 def test_map_deterministic_first_by_typeid(seeded):

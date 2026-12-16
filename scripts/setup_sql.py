@@ -155,16 +155,16 @@ def init_main_schema() -> None:
     """)
 
     # ==========================================
-    # Параметры инвеента (одна на план, только для T2)
+    # Параметры инвеента (одна на план, только для T2) — СТРУКТУРНЫЕ.
+    # Цены ранов здесь НЕ живут (решение №2, 16.12.2026): инвент-цена —
+    # run_costs(T1-продукт, activity='invention'), T2-manufacturing цена —
+    # run_costs(T2-продукт, activity='manufacturing').
     # ==========================================
 
     cur.execute("""
         CREATE TABLE plan_invention (
             plan_id INTEGER PRIMARY KEY,
             t1_bp_typeid INTEGER NOT NULL,
-            t1_bpc_runs INTEGER NOT NULL DEFAULT 1 CHECK (t1_bpc_runs >= 1),
-            t1_invention_run_price REAL NOT NULL DEFAULT 0,
-            t2_manufacturing_run_price REAL NOT NULL DEFAULT 0,
             datacore_a_typeid INTEGER NOT NULL,
             datacore_a_qty INTEGER NOT NULL,
             datacore_b_typeid INTEGER NOT NULL,

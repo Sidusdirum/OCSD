@@ -12,6 +12,7 @@ import src.db.db_manager as dbm
 from tests.db_helpers import connect_test_db
 from src.core.tree_builder import build_scenario_tree
 from src.core.profit import calculate_profit, ProfitReport
+from src.core.invention import calculate_invention_cost, derive_plan_volume
 
 REGION = 10000002  # DEFAULT_REGION_ID
 
@@ -116,11 +117,12 @@ def test_profit_from_plan(db):
     # BPC: bpc_cost * jobs = 5000 * 3
     assert report.cost_bpc == pytest.approx(15000.0)
 
-def test_profit_money_linear_in_runs_not_capacity(db):
-    """Money is LINEAR in run_count, not jobs*max_runs (capacity).
+def test_profit_money_in_executed_runs_capacity(db):
+    """Money basis (16.12.2026): money = за ФАКТИЧЕСКИ ВЫПОЛНЕННЫЕ раны.
 
-    run_count=45, max_runs=20 -> jobs=3, capacity=60. Money must be
-    run_price * run_count (10*45=450), NOT run_price * capacity (10*60=600).
+    БПЦ всегда крутится полными ранами: run_count=45, max_runs=20 -> jobs=3,
+    выполнено = ёмкость = 3*20 = 60 ранов. Money = rate * 60 = 600.
+    (Старый базис «rate * run_count» давал 450 — недозачёт против ёмкости.)
     """
     _seed_sde(db)
     _seed_price(db, 888, min_sell=1000.0)
@@ -133,8 +135,8 @@ def test_profit_money_linear_in_runs_not_capacity(db):
     report = calculate_profit(tree=[], total_product_qty=45 * 20,
                               product_typeid=888, scenario_id=plan_id,
                               bpc_max_runs=20)
-    # jobs = ceil(45/20) = 3 (capacity 60), but money = rate * run_count = 450
-    assert report.cost_runs == pytest.approx(450.0)   # NOT 600.0
+    # jobs = ceil(45/20) = 3 -> выполнено 60 ранов -> money = 600
+    assert report.cost_runs == pytest.approx(600.0)
 
 def test_profit_root_run_price_override(db):
     """Explicit run_price overrides the DB value (live calc)."""
@@ -302,10 +304,10 @@ def _make_invention_plan(db, plan_label="Инвент"):
         label=plan_label, product_typeid=888, run_count=1,
         blueprint_bp_typeid=600, blueprint_kind="bpc", activity="manufacturing",
     )
+    # plan_invention хранит только структурные параметры; цены ранов —
+    # свойство предмета в run_costs (решение №2).
     dbm.save_plan_invention(plan_id, {
-        "t1_bp_typeid": 500, "t1_bpc_runs": 1,
-        "t1_invention_run_price": 0.0,
-        "t2_manufacturing_run_price": 0.0,
+        "t1_bp_typeid": 500,
         "datacore_a_typeid": 1001, "datacore_a_qty": 10,
         "datacore_b_typeid": 1002, "datacore_b_qty": 5,
         "decryptor_typeid": None,
@@ -331,12 +333,13 @@ def test_profit_invention_plan(db):
     assert report.invention_error is None
     # chance = 0.34 * (1 + 0.10) * 1.0 = 0.374
     assert report.invention_chance == pytest.approx(0.374)
-    # market inputs (datacores) carry the broker fee: 2000 * 1.03 = 2060
-    # -> expected = 2060/0.374
-    expected_bpc = 2060.0 / 0.374
-    assert report.invention_cost == pytest.approx(expected_bpc)
-    # runs=10 >= qty=10 -> 1 attempt
-    assert report.cost_bpc == pytest.approx(expected_bpc)
+    # Market inputs (datacores) carry the broker fee: 2000 * 1.03 = 2060.
+    # Invention run price = run_costs(T1-продукт, 'invention') = 0 (не задан).
+    # attempt_cost = 2060; деньги инвента = attempt_cost * attempts (реальные
+    # траты за ВСЕ попытки): 2060 * 1 = 2060. (expected_cost = 2060/0.374 —
+    # аналитическая метрика «за один BPC», НЕ списываемая сумма.)
+    assert report.invention_attempt_cost == pytest.approx(2060.0)
+    assert report.cost_bpc == pytest.approx(2060.0)
 
 def test_profit_invention_with_decryptor(db):
     _seed_invention_sde(db)
@@ -350,9 +353,7 @@ def test_profit_invention_with_decryptor(db):
         blueprint_bp_typeid=600, blueprint_kind="bpc", activity="manufacturing",
     )
     dbm.save_plan_invention(plan_id, {
-        "t1_bp_typeid": 500, "t1_bpc_runs": 1,
-        "t1_invention_run_price": 0.0,
-        "t2_manufacturing_run_price": 0.0,
+        "t1_bp_typeid": 500,
         "datacore_a_typeid": 1001, "datacore_a_qty": 10,
         "datacore_b_typeid": 1002, "datacore_b_qty": 5,
         "decryptor_typeid": 34203,
@@ -364,10 +365,11 @@ def test_profit_invention_with_decryptor(db):
     )
     # chance = 0.34 * 0.6 = 0.204
     assert report.invention_chance == pytest.approx(0.204)
-    # market inputs: 2000 (datacores) + 1000 (decryptor) = 3000 * 1.03 = 3090
-    expected_bpc = 3090.0 / 0.204
-    # T2 BPC runs = 10 + 9 = 19 -> 1 attempt for 19 units
-    assert report.cost_bpc == pytest.approx(expected_bpc)
+    # market inputs: 2000 (datacores) + 1000 (decryptor) = 3000 * 1.03 = 3090;
+    # invention run price = run_costs(T1-продукт, 'invention') = 0 (не задан)
+    # деньги инвента = attempt_cost * attempts = 3090 * 1 = 3090
+    assert report.invention_attempt_cost == pytest.approx(3090.0)
+    assert report.cost_bpc == pytest.approx(3090.0)
 
 def test_profit_invention_error_handled(db):
     """Zero chance (probability=0) -> invention_error, calculation survives."""
@@ -387,6 +389,57 @@ def test_profit_invention_error_handled(db):
     assert "chance" in report.invention_error.lower()
     assert report.invention_chance is None
     assert report.cost_bpc == 0.0
+
+
+def test_t2_economy_ignores_t1_manufacturing_price(db):
+    """T2-экономика: цена manufacturing рана T1 BPC никуда не идёт.
+
+    Три ячейки run_costs — три роли (решение №2, 16.12.2026):
+      run_costs(T1-продукт, 'manufacturing') = 777 — экономика T1-планов
+        (в T2 НЕ участвует);
+      run_costs(T1-продукт, 'invention') = 20 — инвент-составляющая T2;
+      run_costs(T2-продукт, 'manufacturing') = 50 — manufacturing-раны T2.
+    """
+    _seed_invention_sde(db)
+    # T1 BP 500 имеет manufacturing-строку: продукт 100
+    conn = connect_test_db(db)
+    conn.execute("INSERT INTO blueprint_activities VALUES (500, 'manufacturing', 100.0, 1)")
+    conn.execute("INSERT INTO blueprint_products VALUES (500, 'manufacturing', 100, 1, NULL)")
+    conn.commit()
+    conn.close()
+
+    _seed_price(db, 1001, min_sell=100.0)
+    _seed_price(db, 1002, min_sell=200.0)
+    dbm.set_run_price(100, 777.0)                        # T1 manufacturing
+    dbm.set_run_price(888, 50.0)                         # T2 manufacturing
+    dbm.set_run_price(100, 20.0, activity="invention")   # инвент
+
+    plan_id = dbm.create_production_plan(
+        label="T2 цены", product_typeid=888, run_count=10,
+        blueprint_bp_typeid=600, blueprint_kind="bpc", activity="manufacturing",
+    )
+    dbm.save_plan_invention(plan_id, {
+        "t1_bp_typeid": 500,
+        "datacore_a_typeid": 1001, "datacore_a_qty": 10,
+        "datacore_b_typeid": 1002, "datacore_b_qty": 5,
+        "decryptor_typeid": None,
+        "t2_bp_typeid": 600, "t2_product_typeid": 888,
+    })
+
+    virtual = calculate_invention_cost(
+        t1_bp_typeid=500, decryptor_typeid=None, invention_run_price=20.0)
+    vol = derive_plan_volume(run_count=10, product_quantity=20, virtual=virtual)
+    report = calculate_profit(
+        tree=[], total_product_qty=vol.total_items, product_typeid=888,
+        scenario_id=plan_id, plan_volume=vol,
+    )
+
+    # chance=0.34, attempts=10 -> t2_bpcs=3; runs_per_copy=10; root_runs=30
+    # деньги manufacturing = 50 * 30 = 1500 — T1-цена (777) НЕ участвует:
+    assert report.cost_runs == pytest.approx(1500.0)
+    # деньги invention = attempt_cost * attempts = (20 + 2060) * 10 = 20800
+    assert report.invention_attempts == 10
+    assert report.invention_cost == pytest.approx(20800.0)
 
 # ==========================================
 # Step 9 / Step 10 coverage

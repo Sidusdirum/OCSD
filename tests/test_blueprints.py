@@ -120,9 +120,7 @@ def test_create_t2_plan_with_invention(db):
         t2_bp_typeid=777,
         run_count=1,
         invention_params={
-            "t1_bp_typeid": 500, "t1_bpc_runs": 1,
-            "t1_invention_run_price": 0.0,
-            "t2_manufacturing_run_price": 0.0,
+            "t1_bp_typeid": 500,
             "datacore_a_typeid": 1001, "datacore_a_qty": 10,
             "datacore_b_typeid": 1002, "datacore_b_qty": 5,
             "decryptor_typeid": None,

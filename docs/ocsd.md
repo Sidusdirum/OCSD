@@ -136,6 +136,11 @@ PK (bp_typeid, kind), kind ∈ {bpo, bpc, reaction}:
 ВАЖНО: стоимость работы здесь НЕ хранится — это свойство предмета (работы),
 см. run_costs (3.4).
 
+T2-гард (16.12.2026): запись на T2-продукт (есть инвент-источник) НЕ
+создаётся — T2 BPC виртуален, производится инвентом внутри плана.
+find_producible_items исключает такие предметы (NOT EXISTS в поиске),
+BpcDialog._resolve_item_selection блокирует defensively с сообщением.
+
 Удаление защищено проверкой ссылок (find_blueprint_references: планы +
 инвенты; обход — force=True).
 
@@ -152,15 +157,19 @@ PK (bp_typeid, kind), kind ∈ {bpo, bpc, reaction}:
   (свойство плана; проценты резолвятся из app_settings при расчёте —
   будущая автоматизация выбора категории подставит тот же ключ).
 - total_product_qty из схемы УДАЛЁН: объём вычисляется потребителями как
-  run_count × product_quantity (T1; единый источник — derive_plan_volume,
+  jobs_root × runs_per_job × product_quantity (T1 — полная ёмкость джобов,
+  БПЦ всегда крутится полными ранами; единый источник — derive_plan_volume,
   см. 4.7.2).
 - ВНИМАНИЕ (T2-планы): run_count означает инвент-ПОПЫТКИ (раны) T1 BPC —
   источника инвента; attempts = run_count (см. 4.7.1).
 - plan_strategy: {plan_id, typeid, produce_self} — стратегия закупок/производства.
-- plan_invention (1:1 с планом, только T2): t1_bp_typeid, t1_bpc_runs,
-  t1_invention_run_price, t2_manufacturing_run_price,
-  datacore_a/b (typeid+qty), decryptor_typeid, t2_bp_typeid, t2_product_typeid.
-  ВНИМАНИЕ: конкретный id пользовательского T1 BPC (user_bpcs.id) в схеме НЕ
+- plan_invention (1:1 с планом, только T2) — СТРУКТУРНЫЕ параметры:
+  t1_bp_typeid, datacore_a/b (typeid+qty), decryptor_typeid, t2_bp_typeid,
+  t2_product_typeid. Цены ранов здесь НЕ хранятся (решение №2, 16.12.2026):
+  инвент-цена — run_costs(T1-продукт, activity='invention'), T2-manufacturing
+  цена — run_costs(T2-продукт, activity='manufacturing'). Поля
+  t1_bpc_runs / t1_invention_run_price / t2_manufacturing_run_price УДАЛЕНЫ
+  из схемы. ВНИМАНИЕ: конкретный id пользовательского T1 BPC в схеме НЕ
   хранится — при загрузке T2-плана запись T1 BPC резолвится по предмету (концепция
   «1 БПЦ на предмет»). Полное решение — колонка t1_bpc_id (отложено).
 - invention_skills: t1_bp_typeid → skill_bonus (заполняется вручную).
@@ -221,12 +230,14 @@ buy_volume, sell_volume, buy_order_count, sell_order_count.
 | Runs per copy        | ранов за один полный запуск BPC (max_runs)  | blueprint.max_runs           |
 | Run count            | число РАНов (атом денег/выхода)             | production_plan.run_count    |
 | Run price            | цена ОДНОГО рана активности (линейная)      | run_costs (per activity)     |
-| Items produced       | run_count × product_quantity                | вычисляется (derive_plan_volume) |
+| Items produced       | jobs_root × runs_per_job × pq — полная ёмкость джобов | вычисляется (derive_plan_volume) |
 | Jobs (запуски)       | ceil(run_count / runs_per_job) — производная| вычисляется                  |
 
 Принцип (run-model): ран = атом денег/выхода; запуски производны
 (jobs = ceil(run_count / runs_per_job), runs_per_job дефолтно = max_runs —
-UI-поле убрано, backend инертен).
+UI-поле убрано, backend инертен). Выпуск округляется до полной ёмкости
+джобов: БПЦ всегда крутится полными ранами (решение 16.12.2026) —
+total_items = jobs × runs_per_job × pq.
 
 ### 4.2. Дерево производства (per-node модель, tree_builder.py)
 
@@ -319,13 +330,19 @@ produce_price считается рекурсивно, нормализуетс�
 
 Стоимость:
 
-    attempt_cost  = t1_invention_run_price
+    attempt_cost  = invention_run_price
                     + (Σ(dc_price × dc_qty) + decryptor_price) × (1 + broker_fee)
                     # брокерский сбор — на рыночную часть (датакоры + декриптор);
                     # invention run cost — инсталляция, не рынок, без налога
-    expected_cost = attempt_cost / chance                    # за одну T2 BPC
-    attempts      = run_count                                # invention run = 1 попытка
-    cost_bpc      = expected_cost × attempts                 # все попытки, сгоревшие тоже
+    expected_cost = attempt_cost / chance                    # за одну T2 BPC —
+                                                             # аналитическая метрика,
+                                                             # НЕ списываемая сумма
+    invention_attempts = run_count                           # invention run = 1 попытка
+    cost_bpc      = attempt_cost × invention_attempts        # все попытки, сгоревшие тоже
+                                                             # (реальные траты; старая
+                                                             # формула expected_cost ×
+                                                             # attempts двойным счётом
+                                                             # брала риск: траты / chance)
 
 Характеристики T2 BPC: runs = base_runs + dec_runs_mod, ME = 2 + me_mod,
 TE = 4 + te_mod (базовые 2/4 — уточнить при отладке).
@@ -349,11 +366,14 @@ development.md):
 - виртуальный T2 BPC (runs/me/te из результата инвента с
   decryptor-модификаторами) — единственный источник параметров
   производственного дерева;
-- BPC cost = expected_cost × attempts — платятся ВСЕ попытки, включая
-  сгоревшие;
-- поля формы: «T2 run price» (run_price T2-предмета) и «Invention run price»
-  (run_price инвент-операции; дефолт из run_costs T1-предмета; хранится в
-  plan_invention.t1_invention_run_price и входит в attempt_cost).
+- BPC cost = attempt_cost × attempts — платятся ВСЕ попытки, включая
+  сгоревшие (реальные траты); expected_cost — аналитическая метрика «за
+  один BPC» (attempt_cost / chance), не списываемая сумма;
+- поля формы: «T2 run price» и «Invention run price» — свойства предмета в
+  run_costs (решение №2): T2-manufacturing → run_costs(T2-продукт,
+  'manufacturing'), инвент → run_costs(T1-продукт, 'invention'); редактор
+  пишет их при Save, пул читает из того же источника; plan_invention хранит
+  только структурные параметры.
 
 Инвент-инпуты (датакоры + decryptor) отображаются в дереве как display-only
 узлы («<item> (invention input)», qty = на попытку × все попытки); в расчёт
@@ -376,8 +396,8 @@ PlanVolume:
 
     T1 (virtual=None):
         runs_per_job  = runs_per_job or runs_per_copy  # дефолт max_runs
-        total_items   = run_count × pq
         jobs_root     = ceil(run_count / runs_per_job)
+        total_items   = jobs_root × runs_per_job × pq   # полная ёмкость джобов
         attempts      = 0
 
     T2 (virtual задан):
@@ -406,10 +426,16 @@ PlanVolume:
     cost_bpc       = корневой BPC: bpc_cost × jobs_root
                      + Σ компонентных BPC: bpc_cost × jobs_node (шаг 10, аддитивно);
                      для T2: expected_cost × attempts (все попытки инвента)
-    cost_runs      = run_price(предмет) × run_count           # КОРЕНЬ: линейно по ранам
-                   + Σ nodes: run_price(продукт узла) × actual_runs
-                   ВАЖНО: деньги ЛИНЕЙНЫ по РАНам (run_count), а не по ёмкости
-                   запусков (jobs × max_runs)! run_price = цена ОДНОГО рана (per activity).
+    cost_runs      = run_price(предмет) × root_runs          # КОРЕНЬ: деньги = за
+                   + Σ nodes: run_price(продукт узла) × actual_runs   # фактически
+                   # root_runs = jobs_root × runs_per_job (PlanVolume, единый
+                   # источник): T1 = полная ёмкость джобов; T2 manufacturing =
+                   # t2_bpcs × runs_per_copy.
+                   # run_price = цена ОДНОГО рана (per activity) — свойство
+                   # предмета в run_costs.
+                   # Базис (16.12.2026): БПЦ всегда крутится полными ранами —
+                   # деньги за фактически выполненные раны. Старый базис
+                   # (run_count) недозачитывал против ёмкости.
     cost_total     = materials + purchase_broker + bpc + runs
                      purchase_broker = cost_materials × broker_fee
                      (брокерский сбор на рыночные закупки)
@@ -426,10 +452,12 @@ broker_fee ТАКЖЕ берётся с рыночных закупок (мат�
 sales_tax_isk) — GUI не пересчитывает налоги сам.
     bpc_shortage   = max(0, actual_runs_root − quantity × max_runs)
 
-total_items = run_count × product_quantity (T1; вычисляется; для T2 —
+total_items = jobs_root × runs_per_job × product_quantity (T1 — полная
+ёмкость джобов, БПЦ всегда крутится полными ранами; для T2 —
 t2_bpcs × runs_per_copy × pq, см. 4.7.1). Налоги — из app_settings (глобально).
-Перебор неполного запуска остаётся «в никуда» (без трекинга — см.
-development.md §4 п.16).
+Неполных запусков больше нет: выпуск = ёмкость, продаётся весь выпуск;
+«перебор в никуда» остался только у floor T2 BPC (сгоревшие попытки инвента —
+консервативно осознанно, см. development.md §4 п.11).
 
 Live-расчёт в редакторе передаёт в calculate_profit авторитетный plan_volume
 (из _plan_volume) плюс явные инвент-override (invention_params,
@@ -441,10 +469,15 @@ profit.py. Загруженный в редактор сохранённый T2-
 
 aggregate_active_plans() собирает все планы is_active=1 в PoolReport:
 суммы profit/revenue/cost (margin выводится из сумм), агрегированные закупки
-(qty/total_cost/avg_price), инвенты (attempts/expected_cost/datacores),
-реакции (пул-батчи), джобы по активностям, per-plan отчёты. Объём каждого плана вычисляется через
-derive_plan_volume (invention-aware: для T2 — полный выпуск инвента, а не 1
-изделие). Датакоры и декриптор инвент-планов добавляются в purchases (по
+(qty/total_cost/avg_price), инвенты (invention_attempts / invention_cost /
+datacores; invention_cost = attempt_cost × attempts — реальные траты),
+реакции (пул-батчи), джобы по активностям (runs = фактически выполненные
+раны, PlanVolume.root_runs), per-plan отчёты. Объём каждого плана вычисляется
+через derive_plan_volume — публичный резолв resolve_plan_volume(plan)
+(invention-aware: для T2 — виртуальный BPC, полный выпуск инвента, а не
+1 изделие; инвент-цена из run_costs(T1-продукт, 'invention')). Того же
+резолва держится список планов в Overview (Qty/ME/BPC Runs = числа
+редактора). Датакоры и декриптор инвент-планов добавляются в purchases (по
 max_buy_price), хотя в cost_materials они не входят — уже внутри BPC cost.
 
 Пулинг реакций (шаг 5): после слияния планов reaction-узлы объединяются
@@ -455,7 +488,7 @@ profit пула выше суммы per-plan отчётов). Run cost реак�
 (run_costs по продукту реакции, activity='reaction', за ран) начисляется на
 гранулярности батча (по умолчанию 0 — поведение не меняется). Per-plan отчёты не
 трогаются (standalone-взгляд). PoolReport.reactions: PoolReaction
-(typeid, demand_qty, jobs, raw_materials). Тесты:
+(typeid, demand_qty, runs, raw_materials). Тесты:
 tests/test_aggregate_reactions.py.
 
 ## 5. Логирование и отладка
@@ -493,7 +526,9 @@ tests/test_aggregate_reactions.py.
   - T2-блок: Decryptor (combo из таблицы decryptors) + живое превью
     (chance / виртуальный BPC runs/ME/TE / попытки / ожидаемая стоимость);
   - форма: Produce / T1 BPC (или BPC) / Run count («Invention runs» в
-    T2) / Run price («T2 run price» в T2) / **Invention run price** (только T2) /
+    T2) / Run price («T2 run price» в T2; **в T1 скрыто** — цена рана T1
+    есть свойство BPC (run_costs, BpcDialog), T1-save run_costs не трогает) /
+    **Invention run price** (только T2) /
     производные строки («→ attempts → T2 BPCs → items» в T2;
     «→ items will be produced» в T1).
   - пул-переключатель: чекбокс «Include in pool» в строке с именем плана
@@ -501,8 +536,8 @@ tests/test_aggregate_reactions.py.
     в пуле; имя плана автоподставляется из имени предмета (редактируемо);
     при Save → set_plan_active;
   - загрузка сохранённого T2-плана восстанавливает инвент-блок из
-    plan_invention: T1 BPC-запись (резолвится по предмету), Decryptor,
-    Invention/T2 run price;
+    plan_invention: T1 BPC-запись (резолвится по предмету), Decryptor;
+    цены ранов (Invention/T2) грузятся из run_costs (свойства предметов);
   - смена продукта сбрасывает загруженный план (имя → «New scenario»,
     Delete неактивна, чекбокс снят): Save создаёт НОВЫЙ план, а не
     перезатирает открытый;
@@ -541,7 +576,11 @@ tests/test_aggregate_reactions.py.
 - Overview: сверху карточки пула (сводка, закупки, инвент, работы) из
   aggregate_active_plans(); ниже — все сохранённые планы по продуктам;
   клик по имени плана открывает его в редакторе. Агрегация обёрнута в
-  try/except — сбой пула не роняет список планов.
+  try/except — сбой пула не роняет список планов. Строки планов:
+  Qty/ME/BPC Runs из resolve_plan_volume (единый источник — числа
+  редактора; T2 показывает параметры виртуального BPC; невычислимый
+  инвент → «—»). Карточка инвента: «invention runs / invention cost»
+  (invention_cost = attempt_cost × attempts — реальные траты).
 
 ## 7. Внешние источники
 
@@ -561,7 +600,7 @@ tests/test_aggregate_reactions.py.
     2. python scripts/setup_staticdata.py   # → SDE.sqlite
     3. python scripts/setup_marketdata.py   # → Market.sqlite
     4. python scripts/setup_icons.py        # опционально
-    5. python -m pytest tests/ -v           # smoke core-логики (152 теста)
+    5. python -m pytest tests/ -v           # smoke core-логики (все тесты зелёные)
     6. python main.py                       # GUI + отладочная панель
 
 ВАЖНО: setup_sql пересоздаёт ВСЕ три БД — после него обязательны шаги 2 и 3,

@@ -187,16 +187,24 @@ class PlanVolume:
     runs_per_job). runs_per_job defaults to the copy's max_runs.
 
     T1/normal mode (virtual=None):
-        total_items   = run_count * product_quantity
-        jobs_root     = ceil(run_count / runs_per_job)
-        attempts      = 0
+        jobs_root          = ceil(run_count / runs_per_job)
+        total_items        = jobs_root * runs_per_job * product_quantity
+        # BPC всегда крутится полными ранами: запрошенные раны округляются
+        # вверх до целых джобов; выпуск = полная ёмкость джобов (тот же
+        # базис, что и у материалов).
+        invention_attempts = 0
     T2/invention mode (virtual set): an invention run = 1 attempt.
-        attempts      = run_count
-        t2_bpcs       = int(attempts * virtual.success_chance)   # floor, conservative
-        runs_per_copy = virtual.runs
-        me            = virtual.me
-        total_items   = t2_bpcs * runs_per_copy * product_quantity
-        jobs_root     = t2_bpcs
+        invention_attempts = run_count
+        t2_bpcs            = int(invention_attempts * virtual.success_chance)
+        # floor, conservative
+        runs_per_copy      = virtual.runs
+        me                 = virtual.me
+        total_items        = t2_bpcs * runs_per_copy * product_quantity
+        jobs_root          = t2_bpcs
+
+    root_runs = jobs_root * runs_per_job — число ФАКТИЧЕСКИ ВЫПОЛНЕННЫХ
+    ранов, единый базис денег: T1 = полная ёмкость джобов; T2 = раны
+    manufacturing T2 (t2_bpcs * runs_per_copy).
     """
     is_invention: bool
     run_count: int
@@ -204,10 +212,11 @@ class PlanVolume:
     runs_per_copy: int
     runs_per_job: int
     me: int
-    attempts: int
+    invention_attempts: int
     t2_bpcs: int
     total_items: int
     jobs_root: int
+    root_runs: int
     virtual: Optional[VirtualT2BPC] = None
     success_chance: Optional[float] = None
 
@@ -232,8 +241,8 @@ def derive_plan_volume(
     pq = max(1, int(product_quantity))
 
     if virtual is not None:
-        attempts = run_count  # invention run = 1 attempt
-        t2_bpcs = int(attempts * virtual.success_chance)  # floor, conservative
+        invention_attempts = run_count  # invention run = 1 attempt
+        t2_bpcs = int(invention_attempts * virtual.success_chance)  # floor
         runs_per_copy = max(1, int(virtual.runs))
         me = int(virtual.me)
         rpj = runs_per_job if runs_per_job is not None else runs_per_copy
@@ -242,8 +251,9 @@ def derive_plan_volume(
         return PlanVolume(
             is_invention=True, run_count=run_count, product_quantity=pq,
             runs_per_copy=runs_per_copy, runs_per_job=rpj, me=me,
-            attempts=attempts, t2_bpcs=t2_bpcs, total_items=total_items,
-            jobs_root=t2_bpcs, virtual=virtual,
+            invention_attempts=invention_attempts, t2_bpcs=t2_bpcs,
+            total_items=total_items, jobs_root=t2_bpcs,
+            root_runs=t2_bpcs * rpj, virtual=virtual,
             success_chance=virtual.success_chance,
         )
 
@@ -252,11 +262,15 @@ def derive_plan_volume(
     rpj = runs_per_job if runs_per_job is not None else runs_per_copy
     rpj = max(1, int(rpj))
     jobs_root = math.ceil(run_count / rpj) if run_count else 0
-    total_items = run_count * pq
+    # BPC всегда крутится полными ранами: выпуск — полная ёмкость джобов
+    # (jobs_root * runs_per_job), тот же базис, что и у материалов. При
+    # run_count, не кратном runs_per_job, материалы и выручка не расходятся.
+    total_items = jobs_root * rpj * pq
     return PlanVolume(
         is_invention=False, run_count=run_count, product_quantity=pq,
-        runs_per_copy=runs_per_copy, runs_per_job=rpj, me=me, attempts=0,
-        t2_bpcs=0, total_items=total_items, jobs_root=jobs_root,
+        runs_per_copy=runs_per_copy, runs_per_job=rpj, me=me,
+        invention_attempts=0, t2_bpcs=0, total_items=total_items,
+        jobs_root=jobs_root, root_runs=jobs_root * rpj,
     )
 
 # ==========================================
