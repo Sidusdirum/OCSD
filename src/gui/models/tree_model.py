@@ -1,5 +1,9 @@
 from PySide6.QtCore import Qt, QAbstractItemModel, QModelIndex
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import QStyledItemDelegate, QStyleOptionViewItem
 from typing import List, Dict, Any, Optional
+
+from src.gui.theme import PALETTE
 
 
 def _format_isd(value: Any) -> str:
@@ -59,6 +63,70 @@ class ProductionTreeModel(QAbstractItemModel):
         """Обновляет сохраненное состояние раскрытия."""
         self._expanded_state[typeid] = is_expanded
 
+    @staticmethod
+    def _bpc_summary(data: Dict[str, Any],
+                     expanded: bool = False) -> Optional[str]:
+        """
+        Сводка «как считается этот BPC» для РАЗВЁРНУТОЙ ветки (производим)
+        с пользовательской записью BPC: раны (джобы × ранов за джоб),
+        ME/TE копии, цена рана (свойство предмета, run_costs).
+
+        Свёрнутая ветка показывает qty/цены как обычно — сводка только
+        для развёрнутого варианта. Возвращает текст или None — узел не
+        подходит (не развёрнут, нет своего BP, нет записи BPC).
+        """
+        if not expanded or not data.get("has_own_bp"):
+            return None
+        if not data.get("has_bpc_record"):
+            return None
+        jobs = data.get("jobs_needed") or 0
+        runs = data.get("actual_runs") or 0
+        max_runs = data.get("max_runs") or 1
+        me = data.get("me") or 0
+        te = data.get("te") or 0
+        run_price = data.get("run_price") or 0.0
+        parts = [
+            f"{runs} runs = {jobs} jobs × {max_runs}",
+            f"ME {me}, TE {te}",
+            f"{run_price:,.0f} ISK/run",
+        ]
+        return "; ".join(parts)
+
+    def set_live_expanded(self, typeid: int, expanded: bool) -> None:
+        """
+        Живое состояние раскрытия узла (от него зависит вариант отображения:
+        сводка BPC vs qty/цены) + перерисовка строки. Вызывается из
+        обработчика toggling в редакторе.
+        """
+        self._expanded_state[typeid] = expanded
+        node = self._find_live_node(typeid)
+        if node is None:
+            return
+        node.is_expanded = expanded
+        for col in range(self.columnCount(QModelIndex())):
+            idx = self.index(node.row(), col, self._index_of(node))
+            if idx.isValid():
+                self.dataChanged.emit(
+                    idx, idx, [Qt.DisplayRole, Qt.ForegroundRole])
+
+    def _find_live_node(self, typeid: int) -> Optional['TreeNode']:
+        """Живой TreeNode по typeid (в текущем дереве)."""
+        def walk(node: 'TreeNode') -> Optional['TreeNode']:
+            for child in node.children:
+                if child.data.get("typeid") == typeid:
+                    return child
+                found = walk(child)
+                if found is not None:
+                    return found
+            return None
+        return walk(self.root_node)
+
+    def _index_of(self, node: 'TreeNode') -> QModelIndex:
+        """QModelIndex узла (через цепочку родителей)."""
+        if node.parent is None or node.parent is self.root_node:
+            return self.index(node.row(), 0, QModelIndex())
+        return self.index(node.row(), 0, self._index_of(node.parent))
+
     # --- Обязательные методы для QAbstractItemModel ---
 
     def index(self, row: int, column: int, parent: QModelIndex = QModelIndex()) -> QModelIndex:
@@ -97,11 +165,20 @@ class ProductionTreeModel(QAbstractItemModel):
 
         node = self.node_from_index(index)
         col = index.column()
+        # Вариант отображения — по ЖИВОМУ состоянию ветки: развёрнута +
+        # есть запись BPC → сводка; иначе qty/цены как обычно.
+        summary = self._bpc_summary(node.data, expanded=node.is_expanded)
 
         if role == Qt.DisplayRole or role == Qt.UserRole:
             if col == 0:
-                return node.data.get("name", "Unknown")
-            elif col == 1:
+                name = node.data.get("name", "Unknown")
+                # Произведённый компонент с записью BPC: имя + сводка
+                # расчёта в скобках (qty/цены скрыты — см. ниже).
+                return f"{name} ({summary})" if summary else name
+            # qty и цены скрыты для произведённых компонентов с записью BPC
+            if summary:
+                return ""
+            if col == 1:
                 return node.data.get("qty", 0)
             elif col == 2:
                 # Buy price: стоимость закупки количества (min_sell × qty)
@@ -113,6 +190,16 @@ class ProductionTreeModel(QAbstractItemModel):
                 # Produce price: себестоимость производства количества сырьём
                 return _format_isd(node.data.get("produce_price"))
             return ""
+
+        if role == Qt.ForegroundRole and col == 0 and summary:
+            # Синее имя — конвенция «есть запись BPC» (как в браузере).
+            return QColor(PALETTE["AccentColorBlue"])
+
+        if role == Qt.UserRole + 1:
+            # Маркер для FlowingTextDelegate: ячейка со сводкой растягивается
+            # на весь ряд (текст длиннее колонки; остальные колонки у таких
+            # узлов пусты). Только первая колонка.
+            return summary if (col == 0 and summary) else None
 
         if role == Qt.TextAlignmentRole:
             if col > 0:
@@ -130,3 +217,25 @@ class ProductionTreeModel(QAbstractItemModel):
         if index.isValid():
             return index.internalPointer()
         return self.root_node
+
+
+class FlowingTextDelegate(QStyledItemDelegate):
+    """
+    Текст первой колонки идёт дальше по строке (для ячеек со сводкой BPC:
+    маркер UserRole+1). Сводка длиннее колонки Item, а последующие колонки
+    у таких узлов пусты — текст рисуется до края viewport, не обрезаясь
+    на границе колонки.
+    """
+
+    def paint(self, painter, option, index):
+        if index.column() == 0 and index.data(Qt.UserRole + 1):
+            view = self.parent()
+            if view is not None:
+                opt = QStyleOptionViewItem(option)
+                self.initStyleOption(opt, index)
+                # Растянуть rect до правого края viewport (весь ряд).
+                opt.rect.setWidth(
+                    view.viewport().width() - opt.rect.left())
+                super().paint(painter, opt, index)
+                return
+        super().paint(painter, option, index)

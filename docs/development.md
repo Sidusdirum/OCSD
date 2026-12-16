@@ -10,6 +10,23 @@
 
 ## 1. Статус
 
+- СРОЧНО — ПЕРВЫЙ ПУНКТ 17.12.2026: фильтр `published` при импорте SDE.
+  Баг (найден 16.12.2026 ночью): в БД попали **2 рецепта на 1 реакцию** —
+  корень гарда «несколько BP на реакцию» (7_Global_tree.md §4): в
+  SDE-дампе есть nepublished-записи, а импорт их не фильтрует.
+  Фикс — `scripts/setup_staticdata.py`:
+  ① `load_types` — пропускать предметы с `published != true` (поле из
+  types.jsonl; счётчик + печать пропущенных, чтобы аномалия формата
+  поля была видна сразу);
+  ② `load_blueprints` — пропускать чертежи, чей typeid не входит в
+  множество published-предметов (чертёж = предмет; вместе с чертежом
+  не попадают его activities/reactions/materials/products). Порядок
+  вызовов уже верный (load_types → load_blueprints); множество
+  published передавать в load_blueprints.
+  Проверка: пересоздать SDE (setup_sql + setup_staticdata), запрос
+  «сколько reaction-BP производят каждый продукт» — должен быть пуст;
+  живая проверка реакции, на которой ловился баг. Гард
+  ORDER BY + warning (db_manager) остаётся как страховка.
 - HEAD репо: Build 20261211.0.4 (обновляет пользователь; ассистент не
   пушит и не коммитит).
 - Рефакторинг модели данных завершён: production_plan / blueprint /
@@ -76,10 +93,39 @@
   ужат до него); PoolInvention.expected_cost → invention_cost (реальные
   траты инвента, не «expected»); карточка инвеента: «invention runs /
   invention cost»; строки планов: Qty/ME/BPC Runs из PlanVolume (T2 —
-  параметры виртуального BPC; невычислимый инвент → «—»). Legacy-формула
-  _derive_volume осталась только для console_ui (слой на удалении).
+  параметры виртуального BPC; невычислимый инвент → «—»).
   Тесты: test_resolve_plan_volume_t1 / _t2 / _t2_uncomputable.
-- Тесты: 177 passed + 1 skip (ESI-интеграционный, скипается без secrets).
+- Чистка (16.12.2026): удалены мёртвые слои — src/console_ui/ (импортов
+  нет, запрашивал несуществующие таблицы), bpc_management.py (compat
+  «сценарии» — GUI переведён на нативный API: create_plan /
+  get_production_plan / get_plan_strategy / set_plan_strategy /
+  delete_plan / list_plans), tree_builder.apply_scenario +
+  build_production_tree (KI #12), db_manager.set_active_plan /
+  get_active_plan (заменены пулом is_active), колонка
+  production_plan.runs_per_job (инертна; jobs = ceil(run_count /
+  runs_per_job), runs_per_job дефолтно = max_runs). Старые имена
+  проверены — не осталось. Живой Main.sqlite сохранит старую колонку до
+  следующего пересоздания (SELECT * безвреден).
+- Косметика редактора (16.12.2026, доработка): дерево материалов — часть
+  страницы (NoFrame + без рамки QSS), один скроллинг; причина «блока»
+  найдена: высота считалась по is_expanded модели, который не
+  синхронизировался с видом → дочерние строки обрезались без скроллбара
+  (_apply_strategy_visual_state теперь синхронизирует; высота меняется
+  только при реальном изменении). Дёрганье «вверх-обратно» при toggling:
+  тяжёлый пересчёт (resize + econ) вынесен из сигнала раскрытия
+  QTreeView в отложенный проход QTimer.singleShot(0) со склейкой быстрых
+  toggles (_toggle_recalc_pending) — второй layout-проход внутри
+  обновления вида больше не происходит.
+  Отображение по состоянию ветки: РАЗВЁРНУТАЯ с записью BPC → имя
+  AccentColorBlue + сводка («60 runs = 3 jobs × 20; ME 5, TE 20;
+  50,000 ISK/run»), qty/цены скрыты; СВЁРНУТАЯ → qty/цены как обычно.
+  Текст сводки идёт дальше по строке (FlowingTextDelegate, маркер
+  UserRole+1 — рисует до края viewport). Гард: ветку без записи BPC
+  развернуть нельзя. ДЕФОЛТ (16.12.2026): компонент со своим BP без
+  записи BPC — закуплен (производство требует BPC; правило едино для
+  редактора и пула — tree_builder). Поля узла te / has_bpc_record /
+  run_price. Тесты: test_tree_model.py, test_tree_builder_nodes.py.
+- Тесты: 172 passed + 1 skip (ESI-интеграционный, скипается без secrets).
 - Следующая фаза: **Global-tree** (детали — `7_Global_tree.md`).
 
 ## 2. Как работаем (процесс)
@@ -125,12 +171,13 @@ UI цен ранов и МЕ компонентов/реакций: страни
 записей bpc/reaction по категориям/группам), BpcDialog (create/edit,
 нативный API), «BPC cost» + source-вывод; переименование base_cost →
 bpc_cost; строка BPC в редакторе вместо комбо, legacy-BPC read API
-удалён. Plan-CRUD compat (bpc_management) остаётся до чистки после
-Global-tree.
+удалён. Plan-CRUD compat (bpc_management) — на чистке 16.12.2026
+удалён (GUI переведён на нативный API).
 
 ### После Global-tree
-- Чистка: удалить compat-слой bpc_management, legacy set_active_plan,
-  console_ui, apply_scenario; проверить отсутствие старых имён.
+- Чистка — ВЫПОЛНЕНА (16.12.2026): console_ui, bpc_management,
+  apply_scenario/build_production_tree, set_active_plan/get_active_plan,
+  колонка runs_per_job удалены (см. статус §1); старые имена проверены.
 - Слои производства (рефайн / топливо) — позже.
 
 ### В будущее / устарело
@@ -201,15 +248,16 @@ Global-tree.
 3. Partial output reactions: ceil(jobs) даёт выход больше нужного; сырьё
    масштабируется через raw_per_unit × qty; дробный расход округляется
    вверх — физично, не баг.
-4. assert → ValueError в apply_scenario/build_scenario_tree (assert
-   отключается под python -O).
+4. assert → ValueError в build_scenario_tree (assert отключается под
+   python -O); legacy apply_scenario удалён на чистке 16.12.2026.
 5. Commit в get_connection: пишущие операции коммитятся в
    контекст-менеджере.
 6. upsert_blueprint затирает необязательные поля дефолтами — передавать
    optional параметры явно (баг со стиранием bpc_cost исправлен).
 7. Сообщения ошибок core — English (тесты ловят "chance" в invention_error).
-8. Деньги линейны по РАНам (run_price), а не по ёмкости запусков; МЕ-
-   округление — per-launch (ceil на запуск), не per-run.
+8. Деньги — за фактически выполненные раны (root_runs = jobs ×
+   runs_per_job, базис 16.12.2026); МЕ-округление — per-launch (ceil на
+   запуск), не per-run.
 9. Qt-слоты глотают исключения: все GUI-обработчики логируют
    ([editor] ...) и обёрнуты в try/except — иначе «молча не работает».
 10. setup_sql дропает ВСЕ таблицы: после пересоздания обязательны
@@ -218,7 +266,7 @@ Global-tree.
     починено эталонным набором (Parity=34204, Symmetry=34206). Урок:
     хардкод справочников без первоисточника опасен.
 12. Legacy apply_scenario не содержит EVE-исключения ME (база 1) — только
-    новая per-node модель; слой удалится на чистке.
+    новая per-node модель; слой УДАЛЁН на чистке 16.12.2026 — закрыт.
 13. При расхождении кода и теста сверяться с доками/эталоном, а не
     «подгонять» код под устаревший тест.
 14. Гарды реакций (статус 16.12.2026): ① ME/TE только у manufacturing —
@@ -268,14 +316,15 @@ Global-tree.
 
 ## 6. Тесты
 
-`python -m pytest tests/ -v` — ожидается всё зелёное (сейчас 177 passed +
+`python -m pytest tests/ -v` — ожидается всё зелёное (сейчас 172 passed +
 1 skip). Общая фикстура `db` (три временные БД Main/SDE/Market) — в
 `conftest.py`; прямой коннект к тестовой БД — `tests/db_helpers.py::
 connect_test_db` (Main + ATTACH SDE/Market, unqualified-запросы работают
 как до разделения).
 Файлы: test_db_manager (+step2/step3), test_invention, test_plan_volume,
-test_tree_builder (+_nodes), test_profit, test_aggregate (+_reactions),
-test_blueprints, test_bpc_management, test_job_costs, test_structure_bonus,
+test_tree_builder (+_nodes), test_tree_model, test_profit,
+test_aggregate (+_reactions), test_blueprints, test_blueprint_browser,
+test_bpc_dialog, test_job_costs, test_structure_bonus,
 test_run_model_ceil, test_esi_client, test_debug_console.
 Ручная проверка: main.py → отладочная панель (DEBUG) → план → tree build →
 report #N → DONE; логи кидаются разработчику для сверки.

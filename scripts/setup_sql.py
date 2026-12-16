@@ -119,9 +119,9 @@ def init_main_schema() -> None:
     # ==========================================
     # План производства
     # run_count = ЧИСЛО РАНОВ (ран — атом выхода/денег). Запуски (джобы)
-    # производны: jobs = ceil(run_count / runs_per_job).
-    # runs_per_job = ранов на один запуск (1..max_runs копии); NULL =
-    # брать max_runs копии чертёжа.
+    # производны: jobs = ceil(run_count / runs_per_job), runs_per_job
+    # по умолчанию = max_runs копии (колонка runs_per_job удалена как
+    # инертная, 16.12.2026).
     # ==========================================
 
     cur.execute("""
@@ -130,7 +130,6 @@ def init_main_schema() -> None:
             label TEXT NOT NULL UNIQUE,
             product_typeid INTEGER NOT NULL,
             run_count INTEGER NOT NULL DEFAULT 1 CHECK (run_count >= 1),
-            runs_per_job INTEGER CHECK (runs_per_job IS NULL OR runs_per_job >= 1),
             blueprint_bp_typeid INTEGER NOT NULL,
             blueprint_kind TEXT NOT NULL CHECK (blueprint_kind IN ('bpo', 'bpc', 'reaction')),
             activity TEXT NOT NULL CHECK (activity IN ('manufacturing', 'reaction')),

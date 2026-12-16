@@ -12,7 +12,6 @@ import src.db.db_manager as dbm
 from tests.db_helpers import connect_test_db
 from src.core.tree_builder import (
     build_scenario_tree,
-    apply_scenario,
 )
 
 REGION = 10000002  # DEFAULT_REGION_ID (The Forge)
@@ -51,33 +50,6 @@ def _seed_sde(db):
     conn.close()
 
 # ==========================================
-# apply_scenario: валидация и количества
-# ==========================================
-
-def test_apply_scenario_validation():
-    tree = [{"typeid": 1, "quantity_per_run": 1.0, "has_me": 1, "children": []}]
-    with pytest.raises(ValueError, match="ME"):
-        apply_scenario(tree, total_product_qty=10, me=25, bpc_max_runs=10)
-    with pytest.raises(ValueError, match="bpc_max_runs"):
-        apply_scenario(tree, total_product_qty=10, me=0, bpc_max_runs=0)
-    with pytest.raises(ValueError, match="total_product_qty"):
-        apply_scenario(tree, total_product_qty=0, me=0, bpc_max_runs=10)
-
-def test_apply_scenario_quantities():
-    tree = [{"typeid": 1, "quantity_per_run": 10.0, "has_me": 1, "children": []}]
-    # qty=100, runs=20 → jobs = ceil(100/20) = 5
-    # per_job = ceil(10*0.95*20) = 190, qty = 190*5 = 950
-    result = apply_scenario(tree, total_product_qty=100, me=5, bpc_max_runs=20)
-    assert result[0]["qty_per_job"] == 190
-    assert result[0]["qty"] == 950
-    assert result[0]["actual_runs"] == 100  # 5 джобов × 20 ранов
-
-    # has_me=0 → ME игнорируется: per_job = 10*20 = 200, qty = 1000
-    tree_nomme = [{"typeid": 1, "quantity_per_run": 10.0, "has_me": 0, "children": []}]
-    result = apply_scenario(tree_nomme, total_product_qty=100, me=5, bpc_max_runs=20)
-    assert result[0]["qty"] == 1000
-
-# ==========================================
 # build_scenario_tree: цены в узлах
 # ==========================================
 # Семантика (согласована с profit.py default), цены — ЗА ОДНУ ЕДИНИЦУ (display-only):
@@ -106,6 +78,8 @@ def test_tree_prices_two_levels(db):
     """Двухуровневое дерево: produce_price компонента учитывает сырьё."""
     _seed_sde(db)
     _seed_price(db, 111, min_sell=100.0, max_buy=90.0)  # сырьё
+    # компонент производится: запись BPC нужна (дефолт без неё — «закуплен»)
+    dbm.upsert_blueprint(500, "bpc")
 
     # дерево от BP 600: компонент 700 × 10 (produce=True, есть свой BP 500)
     tree = build_scenario_tree(bp_typeid=600, total_product_qty=20, me=0, bpc_max_runs=20)

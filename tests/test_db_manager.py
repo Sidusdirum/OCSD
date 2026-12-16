@@ -137,15 +137,16 @@ def test_plan_lifecycle_and_cascade(db):
     assert inv["datacore_a_qty"] == 100
     assert inv["decryptor_typeid"] == 34201
 
-    # активный план
-    dbm.set_active_plan(plan_id)
-    assert dbm.get_active_plan()["id"] == plan_id
+    # пул: is_active — флаг «план в пуле» (активных может быть много)
+    dbm.set_plan_active(plan_id, True)
+    assert {p["id"] for p in dbm.get_pool_plans()} == {plan_id}
     plan_id2 = dbm.create_production_plan(
         label="Тест2", product_typeid=999, run_count=1,
         blueprint_bp_typeid=1, blueprint_kind="bpo", activity="reaction",
     )
-    dbm.set_active_plan(plan_id2)
-    assert dbm.get_active_plan()["id"] == plan_id2
+    dbm.set_plan_active(plan_id2, True)
+    dbm.set_plan_active(plan_id, False)
+    assert {p["id"] for p in dbm.get_pool_plans()} == {plan_id2}
 
     # каскад: удаление плана чистит стратегию и инвент
     assert dbm.delete_production_plan(plan_id2) is True

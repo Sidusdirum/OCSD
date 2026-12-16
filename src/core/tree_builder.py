@@ -28,8 +28,6 @@ Model (top-down):
     materials are SCALED to the actual output: one pass yields r_pq units
     but ceil-rounding may require fewer, so raw = ceil(raw_base_per_unit * qty / jobs).
     No deep recursion into reactions (raw materials are leaves).
-  - apply_scenario() below is LEGACY (global ME/runs for all nodes),
-    kept for backward compatibility; new code uses build_scenario_tree().
 """
 import logging
 import math
@@ -39,65 +37,15 @@ from src.db.db_manager import (
     get_item_names_bulk,
     get_materials_for_blueprint,
     get_blueprint_map_for_products,
-    get_activity_info,
     get_blueprint_row,
     get_blueprint_entry,
     get_reaction_products_for_materials,
+    get_run_price,
     ACTIVITY_MANUFACTURING,
 )
 from src.db.market import get_prices_bulk, DEFAULT_REGION_ID
 
 log = logging.getLogger("ocsd.core.tree")
-
-
-# ==========================================
-# LEGACY: old global-semantics scenario application.
-# Kept for backward compatibility (old imports/tests).
-# New code should use build_scenario_tree (per-node model).
-# ==========================================
-
-def apply_scenario(
-        tree: List[Dict[str, Any]],
-        total_product_qty: int,
-        me: int,
-        bpc_max_runs: int,
-        strategy_map: Optional[Dict[int, bool]] = None,
-) -> List[Dict[str, Any]]:
-    """Applies GLOBAL scenario parameters to the tree (legacy semantics)."""
-    # ValueError instead of assert: assert is disabled under python -O
-    if not 0 <= me <= 20:
-        raise ValueError(f"ME out of range: {me}")
-    if bpc_max_runs < 1:
-        raise ValueError("bpc_max_runs must be >= 1")
-    if total_product_qty < 1:
-        raise ValueError("total_product_qty must be >= 1")
-
-    jobs_needed = math.ceil(total_product_qty / bpc_max_runs)
-    actual_runs = jobs_needed * bpc_max_runs
-    me_factor = 1.0 - me / 100.0
-
-    def _apply(node: Dict[str, Any]) -> Dict[str, Any]:
-        new_node = dict(node)
-        base = node.get("quantity_per_run", 1)
-        has_me = node.get("has_me", 1)
-
-        if has_me:
-            per_job = math.ceil(base * me_factor * bpc_max_runs)
-        else:
-            per_job = math.ceil(base * bpc_max_runs)  # no ME (reactions, invention)
-
-        new_node["qty_per_job"] = per_job
-        new_node["qty"] = per_job * jobs_needed
-        new_node["actual_runs"] = actual_runs
-
-        tid = node.get("typeid")
-        if tid is not None and strategy_map and tid in strategy_map:
-            new_node["produce"] = strategy_map[tid]
-
-        new_node["children"] = [_apply(c) for c in node.get("children", [])]
-        return new_node
-
-    return [_apply(root) for root in tree]
 
 
 # ==========================================
@@ -107,8 +55,10 @@ def apply_scenario(
 def _node_bp_params(child_bp_typeid: int) -> Dict[str, Any]:
     """
     Own parameters of a node's blueprint:
-    me / max_runs from the user 'blueprint' entry (bpc);
+    me / te / max_runs from the user 'blueprint' entry (bpc);
     product_quantity / has_me from SDE. Defaults when no entry: 0 / 1.
+    has_bpc_record — the user BPC record exists (GUI shows the BPC
+    calculation summary on produced nodes with a record).
     """
     entry = get_blueprint_entry(child_bp_typeid, "bpc")
     sde = get_blueprint_row(child_bp_typeid, ACTIVITY_MANUFACTURING)
@@ -120,13 +70,17 @@ def _node_bp_params(child_bp_typeid: int) -> Dict[str, Any]:
         me = entry['me']
         max_runs = entry['max_runs']
         bpc_cost = entry.get('bpc_cost', 0.0) or 0.0
+        te = entry.get('te', 0) or 0
+        has_bpc_record = True
     else:
-        me, max_runs, bpc_cost = 0, 1, 0.0
+        me, max_runs, bpc_cost, te, has_bpc_record = 0, 1, 0.0, 0, False
 
     return {
         "me": me,
+        "te": te,
         "max_runs": max_runs,
         "bpc_cost": bpc_cost,
+        "has_bpc_record": has_bpc_record,
         "product_quantity": product_quantity,
         "has_me": has_me,
     }
@@ -181,11 +135,17 @@ def _build_nodes(
                 base * me_factor * bonus_factor * runs_per_job)
         qty = per_job * ctx['jobs']
 
-        produce_self = True
+        child_bp = bp_map.get(mat_id)
+
+        # Дефолт (16.12.2026): компонент со своим BP, но БЕЗ записи BPC —
+        # закуплен: производство требует BPC (UI-гард запрещает разворачивать
+        # такие ветви). Явная стратегия переопределяет дефолт.
+        produce_self = not (
+            child_bp is not None
+            and get_blueprint_entry(child_bp, "bpc") is None
+        )
         if strategy_map is not None and mat_id in strategy_map:
             produce_self = strategy_map[mat_id]
-
-        child_bp = bp_map.get(mat_id)
 
         node: Dict[str, Any] = {
             "typeid": mat_id,
@@ -199,7 +159,10 @@ def _build_nodes(
             "qty_per_job": per_job,
             "qty": qty,
             "me": 0,
+            "te": 0,
             "max_runs": 1,
+            "has_bpc_record": False,
+            "run_price": 0.0,
             "product_quantity": 1,
             "jobs_needed": 0,
             "actual_runs": 0,
@@ -217,8 +180,13 @@ def _build_nodes(
 
             node.update({
                 "me": params['me'],
+                "te": params['te'],
                 "max_runs": params['max_runs'],
                 "bpc_cost": params['bpc_cost'],
+                "has_bpc_record": params['has_bpc_record'],
+                # Run price = item property (run_costs, activity='manufacturing',
+                # решение №2) — для сводки BPC в GUI.
+                "run_price": get_run_price(mat_id),
                 "product_quantity": pq,
                 "jobs_needed": jobs_node,
                 "actual_runs": actual_runs,
@@ -423,71 +391,6 @@ def build_scenario_tree(
     )
 
     return tree
-
-
-# ==========================================
-# LEGACY: old recipe tree builder (kept for compatibility).
-# New code uses build_scenario_tree with the per-node model.
-# ==========================================
-
-def build_production_tree(
-        bp_typeid: int,
-        depth_limit: int = 6,
-        current_depth: int = 0,
-        visited_bps: Optional[Set[int]] = None,
-        strategy_map: Optional[Dict[int, bool]] = None,
-) -> List[Dict[str, Any]]:
-    """Recursively builds the production tree for a blueprint (legacy)."""
-    if current_depth >= depth_limit:
-        return []
-    if visited_bps is None:
-        visited_bps = set()
-    if bp_typeid in visited_bps:
-        return []
-
-    materials = get_materials_for_blueprint(bp_typeid, activity="manufacturing")
-    if not materials:
-        return []
-
-    activity_info = get_activity_info(bp_typeid, "manufacturing")
-    has_me = activity_info['has_me'] if activity_info else 1
-
-    visited_bps.add(bp_typeid)
-    try:
-        mat_ids = list(materials.keys())
-        name_map = get_item_names_bulk(mat_ids)
-        bp_map = get_blueprint_map_for_products(mat_ids)
-
-        nodes: List[Dict[str, Any]] = []
-        for mat_id, qty in materials.items():
-            child_bp = bp_map.get(mat_id)
-            has_own_bp = child_bp is not None
-
-            produce_self = True
-            if strategy_map is not None and mat_id in strategy_map:
-                produce_self = strategy_map[mat_id]
-
-            node: Dict[str, Any] = {
-                "typeid": mat_id,
-                "name": name_map.get(mat_id, f"Unknown:{mat_id}"),
-                "quantity_per_run": qty,
-                "produce": produce_self,
-                "has_own_bp": has_own_bp,
-                "has_me": has_me,
-                "children": [],
-            }
-            if produce_self and has_own_bp:
-                node["children"] = build_production_tree(
-                    child_bp,
-                    depth_limit=depth_limit,
-                    current_depth=current_depth + 1,
-                    visited_bps=visited_bps,
-                    strategy_map=strategy_map,
-                )
-            nodes.append(node)
-        return nodes
-    finally:
-        visited_bps.discard(bp_typeid)
 
 
 # ==========================================

@@ -94,6 +94,11 @@ ceil-артефактах партий и завышенных закупках 
   get_reaction_products_for_materials. Явный выбор рецепта в UI не нужен:
   «1 БПЦ на предмет» принудительно в BpcDialog, на живых данных по одному
   рецепту на продукт;
+  КОРЕНЬ НАЙДЕН (17.12.2026): в БД попали nepublished-записи SDE-дампа
+  (2 рецепта на 1 реакцию) — импорт не фильтровал поле published.
+  Фикс — первый пункт плана 17.12.2026 (development.md §1:
+  setup_staticdata.py — load_types/load_blueprints); гард ORDER BY +
+  warning остаётся страховкой.
 - реакция-корень: build_scenario_tree → пустое дерево (устарел, не чиним).
 
 ---
@@ -108,8 +113,9 @@ ceil-артефактах партий и завышенных закупках 
 
 ## 6. После Global-tree
 
-- Чистка (бывш. шаг 7): удалить compat-слой bpc_management, legacy
-  set_active_plan, console_ui, apply_scenario; проверить отсутствие старых имён.
+- Чистка (бывш. шаг 7) — ВЫПОЛНЕНА (16.12.2026): bpc_management,
+  set_active_plan, console_ui, apply_scenario удалены; старые имена
+  проверены.
 - Слои производства (рефайн / топливо) — позже или ещё позже.
 
 ---

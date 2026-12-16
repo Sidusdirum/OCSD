@@ -154,11 +154,12 @@ QPushButton.danger:disabled {
 }
 
 /* === ДЕРЕВО МАТЕРИАЛОВ === */
+/* Без рамки: дерево — часть страницы (один скроллинг на весь редактор),
+   не «своё поле». Высота фиксируется по контенту (editor._resize_tree_view). */
 QTreeView {
     background-color: @MainBackground;
     alternate-background-color: @MainFrameDark;
     color: @TextPrimary;
-    border: 1px solid @MainFrameDark;
     outline: 0;
 }
 

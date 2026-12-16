@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt, QStringListModel, QTimer, QModelIndex, Signal
 from PySide6.QtGui import QCursor, QDoubleValidator, QIntValidator
 
 from src.gui.dialogs.new_bpc import BpcDialog
-from src.gui.models.tree_model import ProductionTreeModel
+from src.gui.models.tree_model import ProductionTreeModel, FlowingTextDelegate
 from src.db.db_manager import (
     find_manufacturable_products,
     find_record_for_item,
@@ -28,16 +28,16 @@ from src.db.db_manager import (
     list_decryptors,
     save_plan_invention,
     get_plan_invention,
+    get_production_plan,
+    get_plan_strategy,
+    set_plan_strategy,
 )
 from src.db.market import get_prices_bulk
-from src.core.bpc_management import (
-    create_scenario,
-    get_scenario_by_id,
-    get_strategy_map_for_scenario,
-    set_component_strategy,
-    delete_plan
+from src.core.blueprints import (
+    create_t2_plan_with_invention,
+    create_plan,
+    delete_plan,
 )
-from src.core.blueprints import create_t2_plan_with_invention
 from src.core.tree_builder import build_scenario_tree
 from src.core.profit import calculate_profit
 from src.core.invention import calculate_invention_cost, derive_plan_volume
@@ -82,6 +82,10 @@ class ScenarioEditorPage(QWidget):
         # Signature of the parameters the VISUAL tree was built with,
         # used to detect when it must be rebuilt (e.g. run count changed).
         self._tree_sig = None
+
+        # Coalescing flag for the deferred toggle recalculation
+        # (heavy work runs outside QTreeView's expansion signal).
+        self._toggle_recalc_pending = False
 
         self.update_timer = QTimer(self)
         self.update_timer.setSingleShot(True)
@@ -285,8 +289,11 @@ class ScenarioEditorPage(QWidget):
         main_layout.addWidget(self.economy_widget)
 
         # 4. Materials tree (no own scrollbar: sized to its content,
-        #    the page scroll area handles scrolling)
+        #    the page scroll area handles scrolling). NoFrame: дерево —
+        #    часть страницы, не «блок» (рамка QSS убрана, фрейм виджета
+        #    тоже снят).
         self.tree_view = QTreeView()
+        self.tree_view.setFrameShape(QFrame.NoFrame)
         self.tree_view.setAlternatingRowColors(True)
         self.tree_view.setEditTriggers(QTreeView.NoEditTriggers)
         self.tree_view.setSelectionMode(QTreeView.SingleSelection)
@@ -297,6 +304,8 @@ class ScenarioEditorPage(QWidget):
         headers = ["Item", "Quantity", "Buy price (ISK)", "Sell price (ISK)", "Produce price (ISK)"]
         self.tree_model = ProductionTreeModel(headers, self)
         self.tree_view.setModel(self.tree_model)
+        # Сводка BPC идёт дальше по строке (текст длиннее колонки Item).
+        self.tree_view.setItemDelegate(FlowingTextDelegate(self.tree_view))
 
         self.tree_view.setColumnWidth(0, 350)
         self.tree_view.setColumnWidth(1, 100)
@@ -344,15 +353,24 @@ class ScenarioEditorPage(QWidget):
 
     def _resize_tree_view(self):
         """Sizes the tree to its visible content so the page scroll area
-        scrolls everything as one unit."""
+        scrolls everything as one unit (no own scrolling, nothing clipped).
+
+        Rows are uniform (the model has no sizeHintRole): one per-row hint
+        fits all rows; padded so font/DPI variance never clips the last
+        row. The tree has no frame (QSS) — it is part of the page, not a
+        separate field.
+        """
         if not self.tree_view.isVisible():
             return
         root = self.tree_model.root_node
         rows = self._count_visible_rows(root)
-        row_h = self.tree_view.sizeHintForRow(0) or 30
+        row_h = max(self.tree_view.sizeHintForRow(0) or 30, 30) + 2
         header_h = self.tree_view.header().height() or 30
-        height = max(rows, 1) * row_h + header_h + 10
-        self.tree_view.setFixedHeight(height)
+        height = max(rows, 1) * row_h + header_h + 16
+        # Менять высоту только если она реально изменилась — лишние
+        # setFixedHeight перекладывают страницу (дёрганье UI при toggling).
+        if height != self.tree_view.height():
+            self.tree_view.setFixedHeight(height)
 
     # ==========================================
     # Invention (T2) volume model
@@ -875,17 +893,40 @@ class ScenarioEditorPage(QWidget):
 
         typeid = node.data["typeid"]
 
+        # Гард (16.12.2026): ветка без записи BPC не разворачивается —
+        # производство требует BPC (создай запись в браузере/диалоге).
+        # Свернутое состояние придёт сигналом collapsed через setExpanded.
+        if expanded and node.data.get("has_own_bp") \
+                and not node.data.get("has_bpc_record"):
+            _debug(f"expand blocked: no BPC record for {typeid}")
+            self.tree_view.setExpanded(index, False)
+            return
+
         # Always update the local strategy
         self.local_strategy[typeid] = expanded
 
-        # Persist collapse state in the model so it survives tree rebuilds
-        self.tree_model.update_expanded_state(typeid, expanded)
+        # Persist collapse state (rebuilds) + live display variant
+        # (модель перерисует строку: сводка BPC vs qty/цены)
+        self.tree_model.set_live_expanded(typeid, expanded)
 
         # Mirror to DB when the scenario is saved
         if self.current_scenario_id:
-            set_component_strategy(self.current_scenario_id, typeid, produce_self=expanded)
+            set_plan_strategy(self.current_scenario_id, typeid, produce_self=expanded)
 
-        # Resize tree to its visible content, then recalculate
+        # Тяжёлый пересчёт (resize + econ) — ОТЛОЖЕН в следующую итерацию
+        # цикла событий: внутри сигнала раскрытия QTreeView он даёт второй
+        # layout-проход поверх внутреннего обновления вида → всплеск
+        # скролла «вверх и обратно». Вариант отображения строки уже
+        # обновлён выше (мгновенная обратная связь клика); быстрые
+        # toggles склеиваются флагом.
+        self._toggle_recalc_pending = True
+        QTimer.singleShot(0, self._on_toggle_recalc)
+
+    def _on_toggle_recalc(self):
+        """Отложенный пересчёт после toggling ветвей (склеивается)."""
+        if not self._toggle_recalc_pending:
+            return
+        self._toggle_recalc_pending = False
         self._resize_tree_view()
         self._calculate_and_show_economy(update_tree=False)
 
@@ -971,7 +1012,13 @@ class ScenarioEditorPage(QWidget):
             _debug(f"ERROR in _rebuild_visual_tree: {exc!r}")
 
     def _apply_strategy_visual_state(self, strategy_map):
-        """Expands/collapses branches according to the strategy."""
+        """Expands/collapses branches according to the strategy.
+
+        Синхронизирует И вид (setExpanded), И живой флаг модели
+        (TreeNode.is_expanded): от него зависят высота дерева (счёт
+        видимых строк — иначе дочерние строки обрезаются без скроллбара)
+        и вариант отображения строки (сводка BPC vs qty/цены).
+        """
         def traverse(node, parent_index):
             for i, child in enumerate(node.children):
                 child_index = self.tree_model.index(i, 0, parent_index)
@@ -979,8 +1026,10 @@ class ScenarioEditorPage(QWidget):
 
                 if strategy_map.get(typeid) is False:
                     self.tree_view.setExpanded(child_index, False)
+                    child.is_expanded = False
                 else:
                     self.tree_view.setExpanded(child_index, True)
+                    child.is_expanded = True
                     traverse(child, child_index)
 
         # Iterate ALL top-level nodes; a collapsed outer branch (= buying it)
@@ -990,8 +1039,10 @@ class ScenarioEditorPage(QWidget):
             typeid = top_node.data.get("typeid")
             if strategy_map.get(typeid) is False:
                 self.tree_view.setExpanded(top_index, False)
+                top_node.is_expanded = False
             else:
                 self.tree_view.setExpanded(top_index, True)
+                top_node.is_expanded = True
                 traverse(top_node, top_index)
 
     # ==========================================
@@ -1112,18 +1163,22 @@ class ScenarioEditorPage(QWidget):
 
                 # Save local strategy to DB
                 for tid, produce in self.local_strategy.items():
-                    set_component_strategy(self.current_scenario_id, tid, produce)
+                    set_plan_strategy(self.current_scenario_id, tid, produce)
 
                 QMessageBox.information(self, "Success", message)
 
             elif self.current_scenario_id is None:
-                # T1: run_costs НЕ трогаем — цена рана есть свойство BPC
-                # (run_costs, BpcDialog); план цену не владеет (решение №2).
-                new_id = create_scenario(
-                    bp_typeid=self.current_bp_typeid,
+                # T1: нативный API планов; run_costs не трогаем — цена рана
+                # есть свойство BPC (run_costs, BpcDialog); план цену не
+                # владеет (решение №2). BPC-запись уже существует ( Save
+                # требует запись; её создаёт BpcDialog).
+                new_id = create_plan(
                     label=label,
+                    product_typeid=self.current_product_id,
                     run_count=run_count,
-                    user_bpc_id=bpc['bp_typeid'],
+                    blueprint_bp_typeid=bpc['bp_typeid'],
+                    blueprint_kind='bpc',
+                    activity='manufacturing',
                 )
                 update_production_plan(
                     new_id,
@@ -1135,7 +1190,7 @@ class ScenarioEditorPage(QWidget):
 
                 # Save local strategy to DB
                 for tid, produce in self.local_strategy.items():
-                    set_component_strategy(self.current_scenario_id, tid, produce)
+                    set_plan_strategy(self.current_scenario_id, tid, produce)
 
                 QMessageBox.information(
                     self, "Success",
@@ -1155,7 +1210,7 @@ class ScenarioEditorPage(QWidget):
                 )
                 # Save local strategy to DB (was missing in this branch)
                 for tid, produce in self.local_strategy.items():
-                    set_component_strategy(self.current_scenario_id, tid, produce)
+                    set_plan_strategy(self.current_scenario_id, tid, produce)
                 _debug(
                     f"plan #{self.current_scenario_id} updated: "
                     f"run_count={run_count}"
@@ -1408,36 +1463,37 @@ class ScenarioEditorPage(QWidget):
     # ==========================================
 
     def load_scenario(self, scenario_id: int):
-        """Loads an existing scenario into the form."""
-        scenario = get_scenario_by_id(scenario_id)
-        if not scenario:
+        """Loads an existing scenario into the form (native plan API)."""
+        plan = get_production_plan(scenario_id)
+        if not plan:
             return
 
         self.current_scenario_id = scenario_id
         self.btn_delete.setEnabled(True)
         self.input_scenario_name.setReadOnly(False)
-        self.input_scenario_name.setText(scenario['label'])
-        self.chk_pool.setChecked(bool(scenario.get('is_active')))
+        self.input_scenario_name.setText(plan['label'])
+        self.chk_pool.setChecked(bool(plan.get('is_active')))
 
         # Structure ME bonus (plan property)
-        bonus_key = scenario.get('structure_me_bonus_key', 'none')
+        bonus_key = plan.get('structure_me_bonus_key', 'none')
         for i in range(self.combo_struct_bonus.count()):
             if self.combo_struct_bonus.itemData(i) == bonus_key:
                 self.combo_struct_bonus.setCurrentIndex(i)
                 break
 
         # Load strategy from DB into local state
-        self.local_strategy = get_strategy_map_for_scenario(scenario_id)
+        self.local_strategy = get_plan_strategy(scenario_id)
 
-        bp_row = get_blueprint_row(scenario['bp_typeid'])
+        bp_row = get_blueprint_row(plan['blueprint_bp_typeid'])
         if bp_row:
             self.current_product_id = bp_row['product_typeid']
-            self.current_bp_typeid = scenario['bp_typeid']
+            self.current_bp_typeid = plan['blueprint_bp_typeid']
             self.input_produce.setText(get_item_name(self.current_product_id))
 
             # Run count and job cost from the plan / item properties
-            self.input_run_count.setText(str(scenario.get('run_count', 1)))
-            self.input_cost.setText(f"{scenario['run_price']:.2f}")
+            # (цена рана — свойство предмета в run_costs, решение №2)
+            self.input_run_count.setText(str(plan.get('run_count', 1)))
+            self.input_cost.setText(f"{get_run_price(plan['product_typeid']):.2f}")
 
             self._detect_invention()
 

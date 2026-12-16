@@ -67,8 +67,9 @@ def test_per_node_me_from_own_bpc(db):
     # jobs_comp = ceil(200 / (10*10)) = 2, actual_runs = 20
     assert comp["jobs_needed"] == 2
     assert comp["actual_runs"] == 20
-    # job cost is no longer a node property (it lives in run_costs)
-    assert "run_price" not in comp
+    # job cost lives in run_costs (item property); the node carries the
+    # run price for the GUI BPC summary (not seeded in this test -> 0.0)
+    assert comp["run_price"] == 0.0
 
     # raw under comp: per_job = ceil(5 * (1-20/100) * 10) = 40 (comp ME!)
     # qty = 40 * jobs_comp(2) = 80
@@ -77,11 +78,24 @@ def test_per_node_me_from_own_bpc(db):
     assert raw["qty"] == 80
 
 def test_no_bpc_entry_defaults(db):
-    """Without a user BPC entry: me=0, max_runs=1."""
+    """Без записи BPC компонент ЗАКУПЛЕН (дефолт, 16.12.2026):
+    производство требует BPC."""
     _seed_two_level(db)
     tree = build_scenario_tree(bp_typeid=600, total_product_qty=20,
                                me=0, bpc_max_runs=20)
     comp = tree[0]
+    assert comp["produce"] is False
+    assert comp["children"] == []
+
+
+def test_bpc_record_default_params(db):
+    """Запись BPC с дефолтами: компонент производится, me=0/max_runs=1."""
+    _seed_two_level(db)
+    dbm.upsert_blueprint(500, "bpc")   # дефолты: me=0, max_runs=1
+    tree = build_scenario_tree(bp_typeid=600, total_product_qty=20,
+                               me=0, bpc_max_runs=20)
+    comp = tree[0]
+    assert comp["produce"] is True
     assert comp["me"] == 0
     assert comp["max_runs"] == 1
     # jobs_comp = ceil(200 / (1*10)) = 20
@@ -89,6 +103,33 @@ def test_no_bpc_entry_defaults(db):
     raw = comp["children"][0]
     # per_job = ceil(5 * 1 * 1) = 5; qty = 5*20 = 100
     assert raw["qty"] == 100
+
+
+def test_bpc_record_fields_on_node(db):
+    """Поля сводки BPC для GUI: has_bpc_record / te / run_price."""
+    _seed_two_level(db)
+    dbm.upsert_blueprint(500, "bpc", me=20, te=15, max_runs=10,
+                         bpc_cost=500.0)
+    dbm.set_run_price(700, 12.5)   # цена рана продукта компонента
+
+    tree = build_scenario_tree(bp_typeid=600, total_product_qty=20,
+                               me=0, bpc_max_runs=20)
+    comp = tree[0]
+    assert comp["has_bpc_record"] is True
+    assert comp["te"] == 15
+    assert comp["run_price"] == pytest.approx(12.5)
+
+
+def test_no_bpc_record_flag(db):
+    """Нет записи BPC -> has_bpc_record False + дефолтные поля нулевые
+    (компонент закуплен — дефолт 16.12.2026)."""
+    _seed_two_level(db)
+    tree = build_scenario_tree(bp_typeid=600, total_product_qty=20,
+                               me=0, bpc_max_runs=20)
+    comp = tree[0]
+    assert comp["has_bpc_record"] is False
+    assert comp["te"] == 0
+    assert comp["run_price"] == 0.0
 
 # ==========================================
 # 2. product_quantity > 1 (ammo-like)
@@ -127,6 +168,8 @@ def test_product_quantity_component(db):
     conn.execute("INSERT INTO blueprint_materials VALUES (900, 'manufacturing', 902, 2.0)")
     conn.commit()
     conn.close()
+    # компонент производится: запись BPC (дефолт без неё — «закуплен»)
+    dbm.upsert_blueprint(900, "bpc")
 
     # total=100, runs=10 -> jobs_root = ceil(100/(10*1)) = 10 (root pq=1!)
     # comp qty = ceil(4*1*10) * 10 = 400
@@ -256,6 +299,8 @@ def test_depth_limit(db):
 def test_depth_limit_two_levels(db):
     """depth_limit=1 -> one level of children under the component."""
     _seed_two_level(db)
+    # компонент производится: запись BPC (дефолт без неё — «закуплен»)
+    dbm.upsert_blueprint(500, "bpc")
     tree = build_scenario_tree(bp_typeid=600, total_product_qty=20,
                                me=0, bpc_max_runs=20, depth_limit=1)
     comp = tree[0]

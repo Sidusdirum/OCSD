@@ -16,9 +16,8 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QCursor
 
-from src.core.bpc_management import group_scenarios_by_product
 from src.core.aggregate import aggregate_active_plans, resolve_plan_volume
-from src.db.db_manager import get_item_name, get_production_plan
+from src.db.db_manager import get_item_name, list_plans, get_plan_invention
 from src.gui.theme import PALETTE
 
 log = logging.getLogger("ocsd.gui.overview")
@@ -133,8 +132,10 @@ class OverviewPage(QWidget):
             if pool.jobs:
                 self._add(self._jobs_card(pool))
 
-        # --- 3. All saved plans grouped by product ---
-        groups = group_scenarios_by_product()
+        # --- 3. All saved plans grouped by product (native plan API) ---
+        groups: dict = {}
+        for plan in list_plans():
+            groups.setdefault(plan['product_typeid'], []).append(plan)
 
         if not groups:
             lbl = QLabel("У вас пока нет сохранённых сценариев.")
@@ -143,8 +144,8 @@ class OverviewPage(QWidget):
             self._add(lbl)
             return
 
-        for product_id, scenarios in groups.items():
-            self._add(self._product_card(product_id, scenarios, pool))
+        for product_id, plans in groups.items():
+            self._add(self._product_card(product_id, plans, pool))
 
     # ==========================================
     # Pool: summary
@@ -260,37 +261,36 @@ class OverviewPage(QWidget):
     # Saved plans (grouped by product)
     # ==========================================
 
-    def _product_card(self, product_id, scenarios, pool):
-        product_name = scenarios[0].get('product_name') or get_item_name(product_id)
+    def _product_card(self, product_id, plans, pool):
+        product_name = get_item_name(product_id)
 
         card, card_layout = self._make_card(f"📦 {product_name}")
 
-        for s in scenarios:
-            card_layout.addWidget(self._scenario_row(s, pool))
+        for plan in plans:
+            card_layout.addWidget(self._scenario_row(plan, pool))
         return card
 
-    def _scenario_row(self, s, pool):
+    def _scenario_row(self, plan, pool):
         scen_row = QFrame()
         scen_row.setProperty("class", "ScenarioRow")
         row_layout = QHBoxLayout(scen_row)
         row_layout.setContentsMargins(10, 8, 10, 8)
 
-        status = s['status']
-        is_active = "✅" if s['is_active'] else "  "
-        type_str = "Инвент" if s['is_invention_scenario'] else "BPC"
+        is_active = "✅" if plan['is_active'] else "  "
+        type_str = "Инвент" if get_plan_invention(plan['id']) else "BPC"
 
         # Clickable scenario name -> open in editor
-        lbl_name = QLabel(s['label'])
+        lbl_name = QLabel(plan['label'])
         lbl_name.setProperty("class", "ScenarioLink")
         lbl_name.setCursor(QCursor(Qt.PointingHandCursor))
         lbl_name.mousePressEvent = (
-            lambda event, sid=s['id']: self.scenario_selected.emit(sid)
+            lambda event, sid=plan['id']: self.scenario_selected.emit(sid)
         )
 
         # Per-plan profit from the pool report (only for active plans)
         profit_str = ""
         if pool is not None:
-            report = pool.reports.get(s['id'])
+            report = pool.reports.get(plan['id'])
             if report is not None:
                 color = _POS if report.profit >= 0 else _NEG
                 profit_str = f" | Profit: {_isk(report.profit)}"
@@ -298,8 +298,7 @@ class OverviewPage(QWidget):
         # Production volume = single source (resolve_plan_volume ->
         # derive_plan_volume): те же числа, что в редакторе. T2: параметры
         # виртуального BPC (ME/runs из инвента); None -> «—».
-        plan_row = get_production_plan(s['id'])
-        vol = resolve_plan_volume(plan_row) if plan_row else None
+        vol = resolve_plan_volume(plan)
         if vol is not None:
             qty_str = f"{vol.total_items:,}"
             me_str = f"{vol.me}%"
@@ -308,7 +307,7 @@ class OverviewPage(QWidget):
             qty_str = me_str = runs_str = "—"
 
         info_text = (
-            f"{is_active} | Status: {status} | ME: {me_str} | "
+            f"{is_active} | ME: {me_str} | "
             f"Qty: {qty_str} | "
             f"BPC Runs: {runs_str} | "
             f"Type: {type_str}{profit_str}"

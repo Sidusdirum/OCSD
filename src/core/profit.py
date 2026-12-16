@@ -353,7 +353,7 @@ def calculate_profit(
     root_pq = _derive_root_product_quantity(plan, root_product_quantity)
 
     if plan is not None and plan.get('run_count'):
-        rpj = plan.get('runs_per_job') or eff_bpc_runs or 1
+        rpj = eff_bpc_runs or 1
         jobs_root = math.ceil(int(plan['run_count']) / max(1, int(rpj)))
     elif eff_bpc_runs > 0:
         jobs_root = math.ceil(total_product_qty / (eff_bpc_runs * root_pq))

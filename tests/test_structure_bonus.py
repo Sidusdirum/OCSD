@@ -131,6 +131,8 @@ def test_structure_bonus_does_not_affect_node_materials(db):
     """Per-node ME is a future story: the bonus must NOT cascade."""
     _seed_two_level_world(db)
     dbm.upsert_blueprint(500, "bpc", max_runs=10)
+    # компонент 700 производится (запись BPC — иначе дефолт «закуплен»)
+    dbm.upsert_blueprint(501, "bpc")
 
     tree = build_scenario_tree(
         bp_typeid=500, total_product_qty=10, me=0, bpc_max_runs=10,

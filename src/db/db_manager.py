@@ -943,15 +943,14 @@ def create_production_plan(
         blueprint_kind: str,
         activity: str,
         structure_me_bonus_key: str = "none",
-        runs_per_job: Optional[int] = None,
 ) -> int:
     """
     Создаёт план, возвращает его id.
 
     Объём плана выражается ТОЛЬКО через run_count = ЧИСЛО РАНОВ (ран — атом
     выхода/денег). Запуски (джобы) производны и выводятся потребителями через
-    derive_plan_volume: jobs = ceil(run_count / runs_per_job). runs_per_job —
-    ранов на один запуск (NULL = max_runs копии чертёжа).
+    derive_plan_volume: jobs = ceil(run_count / runs_per_job), runs_per_job
+    по умолчанию = max_runs копии чертёжа.
     """
     if blueprint_kind not in VALID_BLUEPRINT_KINDS:
         raise ValueError(f"Invalid blueprint_kind: {blueprint_kind}. Expected one of {VALID_BLUEPRINT_KINDS}")
@@ -959,18 +958,16 @@ def create_production_plan(
         raise ValueError(f"Invalid plan activity: {activity}. Expected manufacturing or reaction")
     if run_count < 1:
         raise ValueError(f"run_count must be >= 1, got {run_count}")
-    if runs_per_job is not None and runs_per_job < 1:
-        raise ValueError(f"runs_per_job must be >= 1 or None, got {runs_per_job}")
     validate_structure_bonus_key(structure_me_bonus_key)
 
     with get_connection() as conn:
         cur = conn.execute("""
             INSERT INTO production_plan
-                (label, product_typeid, run_count, runs_per_job,
+                (label, product_typeid, run_count,
                  blueprint_bp_typeid, blueprint_kind, activity,
                  structure_me_bonus_key)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (label, product_typeid, run_count, runs_per_job,
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (label, product_typeid, run_count,
               blueprint_bp_typeid, blueprint_kind, activity,
               structure_me_bonus_key))
         return cur.lastrowid
@@ -980,18 +977,6 @@ def get_production_plan(plan_id: int) -> Optional[Dict[str, Any]]:
     with get_connection() as conn:
         row = conn.execute(
             "SELECT * FROM production_plan WHERE id = ?", (plan_id,)
-        ).fetchone()
-        return dict(row) if row else None
-
-
-def get_active_plan() -> Optional[Dict[str, Any]]:
-    """
-    LEGACY (единоличный активный план). Используется переходным слоем
-    GUI до Шага 8. Для пула используй get_pool_plans / set_plan_active.
-    """
-    with get_connection() as conn:
-        row = conn.execute(
-            "SELECT * FROM production_plan WHERE is_active = 1 LIMIT 1"
         ).fetchone()
         return dict(row) if row else None
 
@@ -1008,7 +993,7 @@ def update_production_plan(plan_id: int, **fields: Any) -> None:
     Частично обновляет план производства по id.
 
     Разрешённые поля (whitelist):
-        label, product_typeid, run_count, runs_per_job,
+        label, product_typeid, run_count,
         blueprint_bp_typeid, blueprint_kind, activity, is_active,
         structure_me_bonus_key.
 
@@ -1022,7 +1007,7 @@ def update_production_plan(plan_id: int, **fields: Any) -> None:
     отсутствием исключения.
     """
     allowed = {
-        "label", "product_typeid", "run_count", "runs_per_job",
+        "label", "product_typeid", "run_count",
         "blueprint_bp_typeid", "blueprint_kind", "activity", "is_active",
         "structure_me_bonus_key",
     }
@@ -1055,15 +1040,6 @@ def update_production_plan(plan_id: int, **fields: Any) -> None:
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError(f"run_count должен быть целым >= 1, получено {value!r}")
         updates["run_count"] = value
-
-    if "runs_per_job" in fields:
-        value = fields["runs_per_job"]
-        if value is not None:
-            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-                raise ValueError(
-                    f"runs_per_job должен быть целым >= 1 или None, получено {value!r}"
-                )
-        updates["runs_per_job"] = value
 
     if "blueprint_bp_typeid" in fields:
         value = fields["blueprint_bp_typeid"]
@@ -1143,19 +1119,6 @@ def get_pool_plans() -> List[Dict[str, Any]]:
             "ORDER BY created_at DESC"
         ).fetchall()
         return [dict(r) for r in rows]
-
-
-# --- LEGACY: единоличный активный план (переходный слой GUI до Шага 8) ---
-
-def set_active_plan(plan_id: int) -> None:
-    """
-    LEGACY: делает план единственным активным (снимает флаг со всех).
-    Используется переходным слоем bpc_management.set_active_scenario.
-    Новый код используй set_plan_active.
-    """
-    with get_connection() as conn:
-        conn.execute("UPDATE production_plan SET is_active = 0")
-        conn.execute("UPDATE production_plan SET is_active = 1 WHERE id = ?", (plan_id,))
 
 
 def delete_production_plan(plan_id: int) -> bool:
