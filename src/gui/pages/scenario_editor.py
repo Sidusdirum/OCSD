@@ -11,6 +11,7 @@ from src.gui.dialogs.new_bpc import BpcDialog
 from src.gui.models.tree_model import ProductionTreeModel, FlowingTextDelegate
 from src.db.db_manager import (
     find_manufacturable_products,
+    find_plan_products,
     find_record_for_item,
     get_blueprint_entry,
     blueprint_label,
@@ -61,8 +62,11 @@ class ScenarioEditorPage(QWidget):
         self.current_product_id = None
         self.current_bp_typeid = None
         self.current_user_bpc_id = None
+        # Активность текущего предмета: 'manufacturing' (вкл. T2) или
+        # 'reaction' — реакция-продукты планируются reaction-планом.
+        self.current_activity = 'manufacturing'
 
-        # {display_name: (product_typeid, blueprint_typeid)}
+        # {display_name: (product_typeid, blueprint_typeid, activity)}
         self._product_map = {}
 
         # Selected BPC params. For T2 products this is the T1 BPC
@@ -544,7 +548,8 @@ class ScenarioEditorPage(QWidget):
         """pq of the root product (items produced per run)."""
         if not self.current_bp_typeid:
             return 1
-        sde = get_blueprint_row(self.current_bp_typeid)
+        sde = get_blueprint_row(
+            self.current_bp_typeid, self.current_activity)
         return (sde['product_quantity'] or 1) if sde else 1
 
     def _parse_run_count(self) -> int:
@@ -708,12 +713,18 @@ class ScenarioEditorPage(QWidget):
             if len(text.strip()) < 2:
                 self._completer_model.setStringList([])
                 return
-            products = find_manufacturable_products(text.strip(), limit=15)
-            names = [(p['name_ru'] or p['name_en']) for p in products]
-            self._product_map = {
-                (p['name_ru'] or p['name_en']): (p['typeid'], p['blueprint_typeid'])
-                for p in products
-            }
+            products = find_plan_products(text.strip(), limit=15)
+            # Дедуп по имени (один предмет — один чертёж): при нескольких
+            # активностях одного предмета сохраняем первую (ORDER BY).
+            self._product_map = {}
+            names = []
+            for p in products:
+                name = p['name_ru'] or p['name_en']
+                if name in self._product_map:
+                    continue
+                self._product_map[name] = (
+                    p['typeid'], p['blueprint_typeid'], p['activity'])
+                names.append(name)
             self._completer_model.setStringList(names)
             _debug(f"found {len(names)} products: {names[:5]}")
             # Force the popup open (robust against Qt popup quirks)
@@ -735,7 +746,8 @@ class ScenarioEditorPage(QWidget):
             _debug(f"'{display_name}' not in product map - ignored")
             return
         self.input_produce.setText(display_name)
-        self.current_product_id, self.current_bp_typeid = self._product_map[display_name]
+        (self.current_product_id, self.current_bp_typeid,
+         self.current_activity) = self._product_map[display_name]
         self.local_strategy = {}   # reset strategy for a new product
 
         # Changing the product "forgets" the loaded plan: Save must create a
@@ -751,8 +763,10 @@ class ScenarioEditorPage(QWidget):
 
         _debug(f"product selected: id={self.current_product_id} bp={self.current_bp_typeid}")
 
-        # Load the stored job cost for this item's job
-        self.input_cost.setText(f"{get_run_price(self.current_product_id):.2f}")
+        # Load the stored job cost for this item's job (цена рана — свойство
+        # предмета в run_costs; для реакции — активность 'reaction').
+        self.input_cost.setText(
+            f"{get_run_price(self.current_product_id, activity=self.current_activity):.2f}")
 
         self._detect_invention()
         self._refresh_bpc_row()
@@ -848,8 +862,11 @@ class ScenarioEditorPage(QWidget):
                     get_item_name(t1_sde['product_typeid']) if t1_sde else "")
             else:
                 product_name = self.input_produce.text().strip()
-            dialog = BpcDialog(self, mode="create", bp_typeid=bp_typeid,
-                               product_name=product_name)
+            dialog = BpcDialog(
+                self, mode="create", bp_typeid=bp_typeid,
+                kind=('reaction' if self.current_activity == 'reaction'
+                      else 'bpc'),
+                product_name=product_name)
             if dialog.exec():
                 self._refresh_bpc_row()
         except Exception as exc:
@@ -946,7 +963,8 @@ class ScenarioEditorPage(QWidget):
             return
 
         try:
-            bp_row = get_blueprint_row(self.current_bp_typeid)
+            bp_row = get_blueprint_row(
+                self.current_bp_typeid, self.current_activity)
             if not bp_row:
                 return
 
@@ -1181,8 +1199,10 @@ class ScenarioEditorPage(QWidget):
                     product_typeid=self.current_product_id,
                     run_count=run_count,
                     blueprint_bp_typeid=bpc['bp_typeid'],
-                    blueprint_kind='bpc',
-                    activity='manufacturing',
+                    blueprint_kind=('reaction'
+                                    if self.current_activity == 'reaction'
+                                    else 'bpc'),
+                    activity=self.current_activity,
                 )
                 update_production_plan(
                     new_id,
@@ -1298,7 +1318,8 @@ class ScenarioEditorPage(QWidget):
             except ValueError:
                 cost = 0.0
 
-            bp_row = get_blueprint_row(self.current_bp_typeid)
+            bp_row = get_blueprint_row(
+                self.current_bp_typeid, self.current_activity)
             if not bp_row:
                 return
 
@@ -1356,7 +1377,13 @@ class ScenarioEditorPage(QWidget):
                 price_mode="default",
                 # T2: live override из поля; T1: без override — экономика
                 # берёт цену рана из run_costs (свойство BPC, решение №2).
-                run_price=cost if self._invention else None,
+                # Реакция: override из поля —calculate_profit берёт цену
+                # рана с активностью manufacturing по умолчанию, а для
+                # реакции она в run_costs под 'reaction' (иначе root run
+                # cost = 0).
+                run_price=cost if (self._invention
+                                   or self.current_activity == 'reaction')
+                else None,
                 user_bpc_id=None if self._invention else self._bpc_data.get('bp_typeid'),
                 bpc_max_runs=runs_per_copy,
                 is_invention_scenario=bool(self._invention),
@@ -1488,7 +1515,11 @@ class ScenarioEditorPage(QWidget):
         # Load strategy from DB into local state
         self.local_strategy = get_plan_strategy(scenario_id)
 
-        bp_row = get_blueprint_row(plan['blueprint_bp_typeid'])
+        # Активность плана (manufacturing/reaction) — для реакция-планов
+        # get_blueprint_row должен искать продукт под активной реакция-BP.
+        self.current_activity = plan.get('activity', 'manufacturing')
+        bp_row = get_blueprint_row(
+            plan['blueprint_bp_typeid'], self.current_activity)
         if bp_row:
             self.current_product_id = bp_row['product_typeid']
             self.current_bp_typeid = plan['blueprint_bp_typeid']
@@ -1497,7 +1528,8 @@ class ScenarioEditorPage(QWidget):
             # Run count and job cost from the plan / item properties
             # (цена рана — свойство предмета в run_costs, решение №2)
             self.input_run_count.setText(str(plan.get('run_count', 1)))
-            self.input_cost.setText(f"{get_run_price(plan['product_typeid']):.2f}")
+            self.input_cost.setText(
+                f"{get_run_price(plan['product_typeid'], activity=self.current_activity):.2f}")
 
             self._detect_invention()
 

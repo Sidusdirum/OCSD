@@ -42,6 +42,7 @@ from src.db.db_manager import (
     get_reaction_products_for_materials,
     get_run_price,
     ACTIVITY_MANUFACTURING,
+    ACTIVITY_REACTION,
 )
 from src.db.market import get_prices_bulk, DEFAULT_REGION_ID
 
@@ -216,6 +217,10 @@ def _build_nodes(
     Returns a list of node dicts (materials of this blueprint).
     """
     materials = get_materials_for_blueprint(bp_typeid, ACTIVITY_MANUFACTURING)
+    if not materials:
+        # Реакция-корень: сырьё из рецепта реакции (у реакция-BP материалы
+        # лежат под активностью 'reaction', manufacturing-пусто).
+        materials = get_materials_for_blueprint(bp_typeid, ACTIVITY_REACTION)
     if not materials:
         return []
 
@@ -494,6 +499,10 @@ def build_scenario_tree(
             f"(must be 1..{bpc_max_runs})")
 
     root_sde = get_blueprint_row(bp_typeid, ACTIVITY_MANUFACTURING)
+    if root_sde is None:
+        # Реакция-корень (план с продуктом реакции): инфо продукта из
+        # рецепта реакции (pq = r_pq, has_me = 0 — у реакций нет ME).
+        root_sde = get_blueprint_row(bp_typeid, ACTIVITY_REACTION)
     root_pq = (root_sde['product_quantity'] or 1) if root_sde else 1
     root_has_me = (root_sde['has_me'] if root_sde and root_sde['has_me'] is not None else 1)
 

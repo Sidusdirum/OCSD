@@ -156,6 +156,31 @@ def find_manufacturable_products(search_text: str, limit: int = 20) -> List[Dict
         return [dict(r) for r in rows]
 
 
+def find_plan_products(search_text: str, limit: int = 20) -> List[Dict[str, Any]]:
+    """Продукты, доступные для планирования: manufacturing (ВКЛЮчая T2) +
+    reaction, по части названия. Для поиска предмета в Scenario editor.
+
+    В отличие от find_producible_items (BPC-диалог, T2 исключён — T2 BPC
+    виртуален) здесь T2 НЕ исключается: T2-продукт выбирают в редакторе,
+    инвент детектится отдельно. Поле `activity` (manufacturing/reaction)
+    говорит, какой чертёж использовать и с какой активностью план.
+    """
+    search = f"%{search_text.lower()}%"
+    with get_connection() as conn:
+        rows = conn.execute("""
+            SELECT DISTINCT i.typeid, i.name_en, i.name_ru,
+                   bp.blueprint_typeid, bp.activity
+            FROM items i
+            JOIN blueprint_products bp ON bp.product_typeid = i.typeid
+            WHERE bp.activity IN ('manufacturing', 'reaction')
+              AND (LOWER(COALESCE(i.name_en, '')) LIKE ?
+                   OR LOWER(COALESCE(i.name_ru, '')) LIKE ?)
+            ORDER BY i.typeid, bp.activity, bp.blueprint_typeid
+            LIMIT ?
+        """, (search, search, limit)).fetchall()
+        return [dict(r) for r in rows]
+
+
 # ==========================================
 # 2. SDE-чертежи
 # ==========================================
@@ -1239,7 +1264,12 @@ def blueprint_label(row: Dict[str, Any], product_typeid: Optional[int] = None) -
         str(row.get("kind", "?")).upper(),
     )
     if product_typeid is None:
-        sde = get_blueprint_row(row["bp_typeid"])
+        # Активность по kind: у reaction-записи продукт лежит под
+        # активностью 'reaction' (дефолтный manufacturing вернул бы None
+        # для реакция-BP -> «Unknown» вместо имени продукта).
+        activity = "reaction" if str(row.get("kind", "")).lower() == "reaction" \
+            else "manufacturing"
+        sde = get_blueprint_row(row["bp_typeid"], activity)
         product_typeid = sde["product_typeid"] if sde else None
     product_name = get_item_name(product_typeid) if product_typeid \
         else f"Unknown ({row['bp_typeid']})"

@@ -427,3 +427,75 @@ def test_depth_limit_two_levels(db):
     assert raw["typeid"] == 111
     # but raw has no children (depth exhausted)
     assert raw["children"] == []
+
+
+# ==========================================
+# Reaction-root (Фаза B fix): план с продуктом реакции
+# ==========================================
+
+def test_reaction_root_builds_tree(db):
+    """Реакция-корень: build_scenario_tree для reaction-BP строит дерево из
+    рецепта реакции (сырьё), а НЕ пустое. До фикса root_sde и материалы
+    искали только под 'manufacturing' -> реакция-корень давал пустое дерево
+    (plan с продуктом реакции не считался)."""
+    conn = connect_test_db(db)
+    conn.execute("INSERT INTO blueprints VALUES (900, 100)")
+    conn.execute(
+        "INSERT INTO blueprint_activities VALUES (900, 'reaction', 100.0, 0)")
+    conn.execute(
+        "INSERT INTO blueprint_products VALUES (900, 'reaction', 300, 6, NULL)")
+    conn.execute(
+        "INSERT INTO blueprint_materials VALUES (900, 'reaction', 400, 2.0)")
+    conn.commit()
+    conn.close()
+
+    # Корень 900 (реакция): сырьё 400 x2 -> 300 (r_pq=6).
+    # total=60, bpc_max_runs=1 -> jobs_root = ceil(60/(1*6)) = 10;
+    # 400: per_job = ceil(2*1*1) = 2 (has_me=0), qty = 2*10 = 20.
+    tree = build_scenario_tree(bp_typeid=900, total_product_qty=60,
+                               me=0, bpc_max_runs=1)
+    assert len(tree) == 1
+    assert tree[0]["typeid"] == 400
+    assert tree[0]["qty"] == 20
+
+
+def test_reaction_root_nested_reaction_material(db):
+    """Реакция-корень, где сырьё — тоже продукт реакции (вложенная реакция):
+    дерево строится, вложенный reaction-узел разворачивается."""
+    conn = connect_test_db(db)
+    # реакция 901: сырьё 111 x4 -> 222 (r_pq=5)
+    conn.execute("INSERT INTO blueprints VALUES (901, 100)")
+    conn.execute(
+        "INSERT INTO blueprint_activities VALUES (901, 'reaction', 50.0, 0)")
+    conn.execute(
+        "INSERT INTO blueprint_products VALUES (901, 'reaction', 222, 5, NULL)")
+    conn.execute(
+        "INSERT INTO blueprint_materials VALUES (901, 'reaction', 111, 4.0)")
+    # реакция 900 (корень): сырьё 222 x2 -> 333 (r_pq=10)
+    conn.execute("INSERT INTO blueprints VALUES (900, 100)")
+    conn.execute(
+        "INSERT INTO blueprint_activities VALUES (900, 'reaction', 100.0, 0)")
+    conn.execute(
+        "INSERT INTO blueprint_products VALUES (900, 'reaction', 333, 10, NULL)")
+    conn.execute(
+        "INSERT INTO blueprint_materials VALUES (900, 'reaction', 222, 2.0)")
+    conn.commit()
+    conn.close()
+    # записи на реакции — иначе вложенная 222 не производится (лист)
+    dbm.upsert_blueprint(900, "reaction")
+    dbm.upsert_blueprint(901, "reaction")
+
+    # Корень 900: сырьё 222 x2 -> 333 (r_pq=10). total=100, max_runs=1
+    # -> jobs_root = ceil(100/10) = 10; 222: per_job=ceil(2*1)=2, qty=20.
+    tree = build_scenario_tree(bp_typeid=900, total_product_qty=100,
+                               me=0, bpc_max_runs=1)
+    assert len(tree) == 1
+    node222 = tree[0]
+    assert node222["typeid"] == 222
+    assert node222["qty"] == 20
+    # 222 — продукт реакции 901 (запись есть) -> вложенный reaction-узел
+    assert node222["activity"] == "reaction"
+    assert node222["produce"] is True
+    # его сырьё 111 развёрнуто (глубокое раскрытие)
+    assert len(node222["children"]) == 1
+    assert node222["children"][0]["typeid"] == 111

@@ -29,7 +29,6 @@ from src.db.db_manager import (
     get_run_price,
     get_item_name,
     get_app_settings,
-    find_record_for_item,
     resolve_structure_me_bonus,
 )
 from src.db.market import DEFAULT_REGION_ID, get_prices_bulk
@@ -69,6 +68,18 @@ class BuyItem:
 
 
 @dataclass
+class PlanSurplus:
+    """План-излишек (MRP, Фаза A): выпуск плана (scheduled receipt) сверх
+    потребности компонентов — на продажу. Стоимость — sell − налоги."""
+    typeid: int
+    name: str
+    receipt: int              # выпуск плана (scheduled receipt)
+    covered: int              # покрытая потребность компонентов (внутр.)
+    surplus: int              # излишек на продажу (receipt - covered)
+    surplus_value_isks: float
+
+
+@dataclass
 class GlobalNettingReport:
     produce_list: List[ProduceItem] = field(default_factory=list)
     buy_list: List[BuyItem] = field(default_factory=list)
@@ -76,6 +87,10 @@ class GlobalNettingReport:
     levels: Dict[int, int] = field(default_factory=dict)
     plan_ids: List[int] = field(default_factory=list)
     total_surplus_value_isks: float = 0.0  # склад: sold-стоимость излишков
+    # MRP (Фаза A): план-излишки — выпуск планов сверх потребности
+    # компонентов, на продажу (tid -> qty). Стоимость — в total_surplus.
+    plan_surpluses: Dict[int, int] = field(default_factory=dict)
+    plan_surplus_list: List[PlanSurplus] = field(default_factory=list)
 
 
 def compute_global_netting(
@@ -86,6 +101,12 @@ def compute_global_netting(
 
     Возвращает GlobalNettingReport: список производства (с ёмкостью и
     излишками), список закупок (с ценами), излишки по компонентам, уровни.
+
+    MRP (Фаза A, 17.12.2026): выпуск планов — scheduled receipts. План-выпуск
+    по предмету X покрывает потребность других планов в X (компонент);
+    непокрытый хвост производится/закупается дополнительно; излишек плана
+    (выпуск − покрытая потребность) — на продажу (plan_surpluses, склад).
+    Сырьё план-продукта идёт каскадом из его собственного дерева.
     """
     plans = get_pool_plans()
 
@@ -99,6 +120,9 @@ def compute_global_netting(
     bom_children: Dict[int, List[Tuple[int, float]]] = {}  # produced: (child, ratio)
     plan_ids: List[int] = []
     invention_inputs: Dict[int, int] = {}       # datacore/decryptor -> qty
+    # MRP (Фаза A): план-выпуск как scheduled receipts + план-излишки
+    receipts: Dict[int, int] = {}               # tid -> выпуск планов (output)
+    plan_surpluses: Dict[int, int] = {}         # tid -> план-излишек (на продажу)
 
     for plan in plans:
         vol = resolve_plan_volume(plan, region_id)
@@ -122,6 +146,9 @@ def compute_global_netting(
         )
         pid = plan['id']
         plan_ids.append(pid)
+        # Scheduled receipts (MRP, Фаза A): выпуск плана — «производим X».
+        receipts[plan['product_typeid']] = \
+            receipts.get(plan['product_typeid'], 0) + vol.total_items
 
         def walk(nodes: List[Dict[str, Any]], depth: int) -> None:
             for n in nodes:
@@ -184,66 +211,46 @@ def compute_global_netting(
             if dec:
                 invention_inputs[dec] = invention_inputs.get(dec, 0) + attempts
 
-    # --- агрегация прямой потребности: производящие vs покупающие ---
-    direct_produce: Dict[int, int] = {}
-    direct_buy: Dict[int, int] = {}
-    for t, pmap in by_plan.items():
-        for pid, qty in pmap.items():
-            if produce_dec.get((pid, t)):
-                direct_produce[t] = direct_produce.get(t, 0) + qty
-            else:
-                direct_buy[t] = direct_buy.get(t, 0) + qty
-
-    def produced(tid: int) -> bool:
-        """Вариант 1: производство требует записи И ≥1 плана (или каскад-
-        дефолт при наличии записи). Все прямые планы покупают -> закуп."""
-        if find_record_for_item(tid) is None:
-            return False
-        if tid in direct_buy and direct_produce.get(tid, 0) == 0:
-            return False
-        return True
-
-    # --- неттинг сверху вниз по уровням (каскад от capacity) ---
-    cascade: Dict[int, float] = {}     # tid -> каскадная потребность (float)
+    # --- Фаза B (чистый MRP): производство = план ---
+    # produced(X) = есть план на X (выпуск > 0). Запись НЕ гард в движке —
+    # его гарантирует редактор (план без BPC не считается/не сохраняется).
+    # Потребность компонентов — из деревьев планов (by_plan, уровень 1);
+    # сырьё производимого предмета приходит из его СОБСТВЕННОГО плана
+    # (by_plan), а НЕ каскадом из дерева родителя (иначе двойной счёт).
+    # Непокрытая потребность (потребность > выпуск) — закуп (вариант а);
+    # излишек выпуска (выпуск > потребность) — на продажу (plan_surpluses).
     produce_items: Dict[int, ProduceItem] = {}
     buy_qty: Dict[int, int] = {}
     surpluses: Dict[int, int] = {}
 
-    max_level = max(levels.values()) if levels else 0
-    for level in range(1, max_level + 1):   # уровень 0 = продукт плана (output)
-        comps = [t for t, lv in levels.items() if lv == level]
-        for t in comps:
-            cap = cap_per_job.get(t, 1) or 1
-            if produced(t):
-                casc = math.ceil(cascade.get(t, 0.0))
-                total_demand = direct_produce.get(t, 0) + casc
-                if total_demand > 0:
-                    jobs = max(1, math.ceil(total_demand / cap))
-                    capacity = jobs * cap
-                    surplus = capacity - total_demand
-                    surpluses[t] = surplus
-                    mr = max_runs_map.get(t, 1) or 1
-                    runs = jobs if is_reaction.get(t) else jobs * mr
-                    # каскад сырья от ёмкости родителя
-                    for (child, ratio) in bom_children.get(t, []):
-                        cascade[child] = cascade.get(child, 0.0) \
-                            + capacity * ratio
-                    produce_items[t] = ProduceItem(
-                        typeid=t, name=get_item_name(t), level=level,
-                        activity=("reaction" if is_reaction.get(t)
-                                  else "manufacturing"),
-                        demand=total_demand, capacity=capacity,
-                        surplus=surplus, jobs=jobs, runs=runs,
-                        run_cost_isks=0.0, material_cost_isks=0.0,
-                        total_isks=0.0,
-                    )
-                # Вариант 1: потребность покупающих планов — всё ещё закуп
-                if direct_buy.get(t, 0) > 0:
-                    buy_qty[t] = buy_qty.get(t, 0) + direct_buy[t]
-            else:
-                b = direct_buy.get(t, 0) + math.ceil(cascade.get(t, 0.0))
-                if b > 0:
-                    buy_qty[t] = buy_qty.get(t, 0) + b
+    for t, pmap in by_plan.items():
+        demand_t = sum(pmap.values())
+        if demand_t <= 0:
+            continue
+        receipt_t = receipts.get(t, 0)
+        if receipt_t > 0:
+            # Производимый предмет (есть план): выпуск покрывает потребность.
+            covered = min(demand_t, receipt_t)
+            surplus_output = receipt_t - covered
+            if surplus_output > 0:
+                plan_surpluses[t] = plan_surpluses.get(t, 0) + surplus_output
+            excess = demand_t - covered
+            if excess > 0:
+                # Непокрытая потребность — закуп (вариант а).
+                buy_qty[t] = buy_qty.get(t, 0) + excess
+            produce_items[t] = ProduceItem(
+                typeid=t, name=get_item_name(t),
+                level=levels.get(t, 1),
+                activity=("reaction" if is_reaction.get(t)
+                          else "manufacturing"),
+                demand=demand_t, capacity=receipt_t,
+                surplus=surplus_output, jobs=0, runs=0,
+                run_cost_isks=0.0, material_cost_isks=0.0,
+                total_isks=0.0,
+            )
+        else:
+            # Нет плана — закуп всей потребности.
+            buy_qty[t] = buy_qty.get(t, 0) + demand_t
 
     # --- инвент-входы в закуп ---
     for tid, qty in invention_inputs.items():
@@ -251,7 +258,9 @@ def compute_global_netting(
             buy_qty[tid] = buy_qty.get(tid, 0) + qty
 
     # --- экономика: цены ---
-    all_ids = set(list(produce_items.keys()) + list(buy_qty.keys()))
+    # план-излишки тоже в выборке (их sell-цена нужна для стоимости склада)
+    all_ids = set(list(produce_items.keys()) + list(buy_qty.keys())
+                  + list(plan_surpluses.keys()))
     prices = get_prices_bulk(list(all_ids), region_id) if all_ids else {}
 
     def price_of(tid: int) -> float:
@@ -291,11 +300,27 @@ def compute_global_netting(
         item.run_cost_isks = run_cost
         item.material_cost_isks = mat_cost
         item.total_isks = run_cost + mat_cost
-        # стоимость излишка: излишек * sell-цена * (1 - налоги)
+        # Стоимость излишка — для отображения в производстве. В общий склад
+        # НЕ добавляется: в Фазе B излишек производства = план-излишек
+        # (выпуск − покрытая потребность), склад уже посчитан из
+        # plan_surpluses ниже (иначе двойной счёт).
         if item.surplus > 0:
             item.surplus_value_isks = (
                 item.surplus * sell_price_of(tid) * net_sell_factor)
-            total_surplus_value += item.surplus_value_isks
+
+    # Стоимость план-излишков (выпуск планов сверх потребности компонентов,
+    # на продажу) — та же sell-формула, в общий склад.
+    plan_surplus_list: List[PlanSurplus] = []
+    for tid, qty in plan_surpluses.items():
+        receipt = receipts.get(tid, 0)
+        value = qty * sell_price_of(tid) * net_sell_factor
+        total_surplus_value += value
+        plan_surplus_list.append(PlanSurplus(
+            typeid=tid, name=get_item_name(tid),
+            receipt=receipt, covered=receipt - qty, surplus=qty,
+            surplus_value_isks=value,
+        ))
+    plan_surplus_list.sort(key=lambda p: (p.name.lower(), p.typeid))
 
     # --- сортировка: уровень, затем имя ---
     produce_list = sorted(
@@ -311,6 +336,8 @@ def compute_global_netting(
         levels=levels,
         plan_ids=plan_ids,
         total_surplus_value_isks=total_surplus_value,
+        plan_surpluses=plan_surpluses,
+        plan_surplus_list=plan_surplus_list,
     )
     log.info(
         "global netting: plans=%s produce=%s buy=%s surpluses=%s "

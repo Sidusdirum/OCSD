@@ -32,6 +32,11 @@ PRODUCE_COLS = (
 BUY_COLS = (
     "Категория", "Компонент", "Ур.", "Кол-во", "Цена", "ISK итого",
 )
+# План-излишки (MRP, Фаза A): выпуск плана сверх потребности компонентов.
+PLAN_SURPLUS_COLS = (
+    "Категория", "Компонент", "Выпуск плана", "Внутр. потребление",
+    "Излишек (на продажу)", "ISK излишка",
+)
 
 
 def _fmt_isks(value: float) -> str:
@@ -103,8 +108,20 @@ class NettingPage(QWidget):
         buy_layout.addWidget(self.buy_table)
         splitter.addWidget(buy_section)
 
+        ps_section = QWidget()
+        ps_layout = QVBoxLayout(ps_section)
+        ps_layout.setContentsMargins(0, 0, 0, 0)
+        ps_layout.setSpacing(6)
+        ps_label = QLabel("План-выпуска (на продажу)")
+        ps_label.setProperty("class", "CardTitle")
+        ps_layout.addWidget(ps_label)
+        self.plan_surplus_table = self._make_table(PLAN_SURPLUS_COLS)
+        ps_layout.addWidget(self.plan_surplus_table)
+        splitter.addWidget(ps_section)
+
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
+        splitter.setStretchFactor(2, 1)
         layout.addWidget(splitter, 1)
 
     def _make_table(self, cols):
@@ -132,9 +149,11 @@ class NettingPage(QWidget):
             log.exception("[netting] compute failed: %r", exc)
             report = None
 
-        if report is None or (not report.produce_list and not report.buy_list):
+        if report is None or (not report.produce_list and not report.buy_list
+                              and not report.plan_surplus_list):
             self.prod_table.setRowCount(0)
             self.buy_table.setRowCount(0)
+            self.plan_surplus_table.setRowCount(0)
             self.lbl_surplus_total.setText("")
             self.lbl_empty.setVisible(True)
             return
@@ -142,6 +161,7 @@ class NettingPage(QWidget):
 
         self._fill_produce(report)
         self._fill_buy(report)
+        self._fill_plan_surplus(report)
         self.lbl_surplus_total.setText(
             f"Склад (sold − налоги): "
             f"{report.total_surplus_value_isks:,.0f} ISK")
@@ -212,3 +232,29 @@ class NettingPage(QWidget):
                     (Qt.AlignRight if col >= 2 else Qt.AlignLeft)
                     | Qt.AlignVCenter)
                 self.buy_table.setItem(row, col, item)
+
+    def _fill_plan_surplus(self, report):
+        """План-излишки (MRP): выпуск плана сверх потребности компонентов."""
+        items = sorted(
+            report.plan_surplus_list,
+            key=lambda p: (self._category_name(p.typeid), p.name.lower()))
+        self.plan_surplus_table.setRowCount(len(items))
+        accent = QColor(PALETTE["AccentColorMint"])
+        for row, p in enumerate(items):
+            surplus_item = QTableWidgetItem(str(p.surplus))
+            if p.surplus > 0:
+                surplus_item.setForeground(QBrush(accent))
+            values = (
+                self._category_name(p.typeid),
+                p.name,
+                str(p.receipt),
+                str(p.covered),
+                None,  # 4: излишек (особая раскраска)
+                _fmt_isks(p.surplus_value_isks),
+            )
+            for col, val in enumerate(values):
+                item = surplus_item if col == 4 else QTableWidgetItem(val)
+                item.setTextAlignment(
+                    (Qt.AlignRight if col >= 2 else Qt.AlignLeft)
+                    | Qt.AlignVCenter)
+                self.plan_surplus_table.setItem(row, col, item)
