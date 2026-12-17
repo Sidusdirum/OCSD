@@ -86,6 +86,119 @@ def _node_bp_params(child_bp_typeid: int) -> Dict[str, Any]:
     }
 
 
+def _build_nested_reaction(
+        raw_id: int,
+        raw_base: float,
+        raw_per_job: int,
+        raw_qty: int,
+        depth: int,
+        depth_limit: int,
+        visited: Set[int],
+        strategy_map: Optional[Dict[int, bool]],
+) -> Optional[Dict[str, Any]]:
+    """
+    Deep expansion (17.12.2026): вложенный reaction-узел под реакцией.
+
+    Материал raw_id — продукт реакции, И производство разрешено (есть
+    запись reaction ИЛИ явная стратегия True) — строим reaction-узел с
+    своим сырьём (рекурсия до глубины). Иначе None — вызывающий строит
+    закупочный лист. Правило «производство требует записи» то же, что у
+    компонентов (16.12.2026).
+
+    raw_base/raw_per_job/raw_qty — расход raw_id в рецепте родителя
+    (значения, которые было бы у листа). Имя узла выставляет вызывающий.
+    """
+    rxn = get_reaction_products_for_materials([raw_id])
+    if not rxn:
+        return None
+    r = rxn[0]
+    r_bp = r['blueprint_typeid']
+
+    if strategy_map is not None and raw_id in strategy_map:
+        produce = strategy_map[raw_id]
+    else:
+        produce = get_blueprint_entry(r_bp, "reaction") is not None
+    if not produce:
+        return None
+
+    r_pq = r['product_quantity'] or 1
+    jobs_nested = max(1, math.ceil(raw_qty / r_pq))
+
+    node: Dict[str, Any] = {
+        "typeid": raw_id,
+        "name": f"Unknown:{raw_id}",
+        "quantity_per_run": raw_base,
+        "produce": True,
+        "has_own_bp": False,
+        "has_me": 0,
+        "activity": "reaction",
+        "children": [],
+        "qty_per_job": raw_per_job,
+        "qty": raw_qty,
+        "me": 0,
+        "te": 0,
+        "max_runs": 1,
+        "has_bpc_record": get_blueprint_entry(r_bp, "reaction") is not None,
+        "run_price": get_run_price(raw_id, activity="reaction"),
+        "product_quantity": r_pq,
+        "jobs_needed": jobs_nested,
+        "actual_runs": jobs_nested,
+    }
+
+    # Сырьё вложенной реакции — глубокая рекурсия (тот же паттерн, что у
+    # верхнего reaction-узла: visited по recipe-BP + depth_limit).
+    if depth + 1 < depth_limit and r_bp not in visited:
+        visited.add(r_bp)
+        try:
+            r_materials = get_materials_for_blueprint(r_bp, "reaction")
+            raw2_names = get_item_names_bulk(list(r_materials.keys()))
+            raw_nodes = []
+            for raw2_id, raw2_base in r_materials.items():
+                raw_per_unit = raw2_base / r_pq
+                raw_total_exact = raw_per_unit * raw_qty
+                raw2_per_job = math.ceil(raw_total_exact / jobs_nested)
+                raw2_qty = raw2_per_job * jobs_nested
+                nested = _build_nested_reaction(
+                    raw2_id, raw2_base, raw2_per_job, raw2_qty,
+                    depth + 1, depth_limit, visited, strategy_map,
+                )
+                if nested is not None:
+                    nested["name"] = raw2_names.get(
+                        raw2_id, f"Unknown:{raw2_id}")
+                    raw_nodes.append(nested)
+                    continue
+                raw_nodes.append({
+                    "typeid": raw2_id,
+                    "name": raw2_names.get(
+                        raw2_id, f"Unknown:{raw2_id}"),
+                    "quantity_per_run": raw2_base,
+                    "produce": False,
+                    "has_own_bp": False,
+                    "has_me": 0,
+                    "activity": "reaction",
+                    "children": [],
+                    "qty_per_job": raw2_per_job,
+                    "qty": raw2_qty,
+                    "me": 0,
+                    "max_runs": 1,
+                    "has_bpc_record": False,
+                    "run_price": 0.0,
+                    "product_quantity": 1,
+                    "jobs_needed": 0,
+                    "actual_runs": 0,
+                })
+            node["children"] = raw_nodes
+            log.debug(
+                "nested reaction %s (raw of parent recipe): qty=%s "
+                "recipe_bp=%s r_pq=%s -> jobs=%s children=%s",
+                raw_id, raw_qty, r_bp, r_pq, jobs_nested,
+                len(raw_nodes),
+            )
+        finally:
+            visited.discard(r_bp)
+    return node
+
+
 def _build_nodes(
         bp_typeid: int,
         ctx: Dict[str, Any],
@@ -136,14 +249,24 @@ def _build_nodes(
         qty = per_job * ctx['jobs']
 
         child_bp = bp_map.get(mat_id)
+        # Рецепт реакции (если у материала нет manufacturing-BP) —
+        # получаем ОДИН раз: используется и в дефолте, и в узле.
+        reactions = [] if child_bp is not None else \
+            get_reaction_products_for_materials([mat_id])
 
-        # Дефолт (16.12.2026): компонент со своим BP, но БЕЗ записи BPC —
-        # закуплен: производство требует BPC (UI-гард запрещает разворачивать
-        # такие ветви). Явная стратегия переопределяет дефолт.
-        produce_self = not (
-            child_bp is not None
-            and get_blueprint_entry(child_bp, "bpc") is None
-        )
+        # Дефолт (16.12.2026): производство требует записи —
+        # компонент: запись BPC; реакция: запись reaction (UI-гард
+        # запрещает разворачивать ветви без записи). Чисто закупочные
+        # материалы «производятся» дефолтом (лист). Явная стратегия
+        # переопределяет дефолт.
+        if child_bp is not None:
+            produce_self = get_blueprint_entry(child_bp, "bpc") is not None
+        elif reactions:
+            produce_self = get_blueprint_entry(
+                reactions[0]["blueprint_typeid"], "reaction") is not None
+        else:
+            produce_self = True
+
         if strategy_map is not None and mat_id in strategy_map:
             produce_self = strategy_map[mat_id]
 
@@ -228,7 +351,6 @@ def _build_nodes(
 
         elif produce_self and child_bp is None:
             # --- reaction node (no manufacturing blueprint) ---
-            reactions = get_reaction_products_for_materials([mat_id])
             if reactions:
                 r = reactions[0]
                 r_bp = r['blueprint_typeid']
@@ -240,6 +362,12 @@ def _build_nodes(
                     "activity": "reaction",
                     "me": 0,
                     "max_runs": 1,
+                    # Запись + цена рана (run_costs, activity='reaction') —
+                    # для сводки реакции в GUI (тот же режим, что у
+                    # компонентов; 17.12.2026).
+                    "has_bpc_record": get_blueprint_entry(
+                        r_bp, "reaction") is not None,
+                    "run_price": get_run_price(mat_id, activity="reaction"),
                     "product_quantity": r_pq,
                     "jobs_needed": jobs_node,
                     "actual_runs": jobs_node,
@@ -252,17 +380,30 @@ def _build_nodes(
                     jobs_node, output_scale,
                 )
 
-                # reaction raw materials — purchased leaves (no deep recursion)
+                # Сырьё реакции — закупочные листья ИЛИ вложенные
+                # reaction-узлы (deep expansion, 17.12.2026: сырьё с
+                # рецептом и записью/стратегией → узел со своим сырьём).
                 if depth < depth_limit and r_bp not in visited:
                     visited.add(r_bp)
                     try:
                         r_materials = get_materials_for_blueprint(r_bp, "reaction")
                         raw_nodes = []
                         for raw_id, raw_base in r_materials.items():
-                            # exact per-unit consumption scaled to actual output
+                            # точный расход на единицу, отмасштабированный
+                            # на фактический выпуск
                             raw_per_unit = raw_base / r_pq
                             raw_total_exact = raw_per_unit * qty
                             raw_per_job = math.ceil(raw_total_exact / jobs_node)
+                            raw_qty = raw_per_job * jobs_node
+
+                            nested = _build_nested_reaction(
+                                raw_id, raw_base, raw_per_job, raw_qty,
+                                depth, depth_limit, visited, strategy_map,
+                            )
+                            if nested is not None:
+                                raw_nodes.append(nested)
+                                continue
+
                             raw_nodes.append({
                                 "typeid": raw_id,
                                 "name": name_map.get(raw_id, f"Unknown:{raw_id}"),
@@ -273,9 +414,11 @@ def _build_nodes(
                                 "activity": "reaction",
                                 "children": [],
                                 "qty_per_job": raw_per_job,
-                                "qty": raw_per_job * jobs_node,
+                                "qty": raw_qty,
                                 "me": 0,
                                 "max_runs": 1,
+                                "has_bpc_record": False,
+                                "run_price": 0.0,
                                 "product_quantity": 1,
                                 "jobs_needed": 0,
                                 "actual_runs": 0,
@@ -284,8 +427,7 @@ def _build_nodes(
                                 "reaction raw %s: base=%s per_unit=%s "
                                 "exact=%s per_job=%s qty=%s",
                                 raw_id, raw_base, raw_per_unit,
-                                raw_total_exact, raw_per_job,
-                                raw_per_job * jobs_node,
+                                raw_total_exact, raw_per_job, raw_qty,
                                 )
                         node["children"] = raw_nodes
                         # enrich names for raw materials not in parent map

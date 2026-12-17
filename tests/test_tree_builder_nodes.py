@@ -206,6 +206,8 @@ def _seed_reaction(db):
 
 def test_reaction_node(db):
     _seed_reaction(db)
+    # запись реакции — иначе дефолт «закуплен» (16.12.2026)
+    dbm.upsert_blueprint(900, "reaction")
 
     # total=10, runs=10 -> jobs_root = ceil(10/(10*1)) = 1
     # node 333: per_job = ceil(5*1*10)=50, qty=50
@@ -248,6 +250,7 @@ def test_reaction_partial_output_scaling(db):
     conn.execute("INSERT INTO blueprint_products VALUES (900, 'reaction', 333, 10, NULL)")
     conn.commit()
     conn.close()
+    dbm.upsert_blueprint(900, "reaction")  # запись — иначе дефолт «закуплен»
 
     # total=1, runs=1 -> jobs_root=1; node 333: per_job=5, qty=5
     # reaction pq=10 -> jobs=1 (one pass yields 10, need 5)
@@ -266,6 +269,8 @@ def test_reaction_partial_output_scaling(db):
 def test_reaction_disabled_by_strategy(db):
     """Strategy 'buy 333' -> no reaction node, plain purchased leaf."""
     _seed_reaction(db)
+    dbm.upsert_blueprint(900, "reaction")  # запись есть — стратегия
+    # переопределяет дефолт «производим»
     tree = build_scenario_tree(bp_typeid=950, total_product_qty=10,
                                me=0, bpc_max_runs=10,
                                strategy_map={333: False})
@@ -273,6 +278,118 @@ def test_reaction_disabled_by_strategy(db):
     assert node["produce"] is False
     assert node["children"] == []
     assert node["qty"] == 50
+
+
+def test_reaction_no_record_purchased_by_default(db):
+    """Реакция без записи — закуплена по дефолту (тот же режим, что у
+    компонентов): узел — лист, сырьё реакции не строится."""
+    _seed_reaction(db)
+    tree = build_scenario_tree(bp_typeid=950, total_product_qty=10,
+                               me=0, bpc_max_runs=10)
+    node = tree[0]
+    assert node["produce"] is False
+    assert node["children"] == []
+    assert node["qty"] == 50
+
+
+def test_reaction_record_fields(db):
+    """Поля сводки реакции для GUI: has_bpc_record + run_price
+    (run_costs, activity='reaction')."""
+    _seed_reaction(db)
+    dbm.upsert_blueprint(900, "reaction")
+    dbm.set_run_price(333, 12.0, activity="reaction")
+    tree = build_scenario_tree(bp_typeid=950, total_product_qty=10,
+                               me=0, bpc_max_runs=10)
+    node = tree[0]
+    assert node["produce"] is True
+    assert node["activity"] == "reaction"
+    assert node["has_bpc_record"] is True
+    assert node["run_price"] == pytest.approx(12.0)
+
+
+def _seed_reaction_chain(db):
+    """Цепочка реакций (deep expansion, 17.12.2026):
+    root 950 -> 999 (pq=1), материал 333 x5;
+    реакция 900: сырьё 111 x2 -> 333 x10;
+    реакция 901: сырьё 222 x4 -> 111 x5 (111 — продукт реакции 901!)."""
+    conn = connect_test_db(db)
+    conn.execute("INSERT INTO blueprints VALUES (950, 100)")
+    conn.execute("INSERT INTO blueprint_activities VALUES (950, 'manufacturing', 10.0, 1)")
+    conn.execute("INSERT INTO blueprint_products VALUES (950, 'manufacturing', 999, 1, NULL)")
+    conn.execute("INSERT INTO blueprint_materials VALUES (950, 'manufacturing', 333, 5.0)")
+    conn.execute("INSERT INTO blueprints VALUES (900, 100)")
+    conn.execute("INSERT INTO blueprint_activities VALUES (900, 'reaction', 100.0, 0)")
+    conn.execute("INSERT INTO blueprint_materials VALUES (900, 'reaction', 111, 2.0)")
+    conn.execute("INSERT INTO blueprint_products VALUES (900, 'reaction', 333, 10, NULL)")
+    conn.execute("INSERT INTO blueprints VALUES (901, 100)")
+    conn.execute("INSERT INTO blueprint_activities VALUES (901, 'reaction', 50.0, 0)")
+    conn.execute("INSERT INTO blueprint_materials VALUES (901, 'reaction', 222, 4.0)")
+    conn.execute("INSERT INTO blueprint_products VALUES (901, 'reaction', 111, 5, NULL)")
+    conn.commit()
+    conn.close()
+
+
+def test_deep_reaction_expansion(db):
+    """Сырьё реакции с рецептом + записью → вложенный reaction-узел
+    со своим сырьём (глубокое раскрытие)."""
+    _seed_reaction_chain(db)
+    dbm.upsert_blueprint(900, "reaction")   # запись верхней реакции
+    dbm.upsert_blueprint(901, "reaction")   # запись вложенной реакции
+    dbm.set_run_price(333, 10.0, activity="reaction")
+    dbm.set_run_price(111, 7.0, activity="reaction")
+
+    # total=10, runs=10 -> jobs_root=1; 333: qty=50, jobs=5 (r_pq=10)
+    # сырьё 111: exact=0.2*50=10 -> per_job=2, qty=10
+    tree = build_scenario_tree(bp_typeid=950, total_product_qty=10,
+                               me=0, bpc_max_runs=10)
+    node333 = tree[0]
+    assert node333["activity"] == "reaction"
+
+    raw111 = node333["children"][0]
+    assert raw111["typeid"] == 111
+    assert raw111["activity"] == "reaction"     # вложенный reaction-узел
+    assert raw111["produce"] is True
+    assert raw111["has_bpc_record"] is True
+    assert raw111["run_price"] == pytest.approx(7.0)
+    # вложенная реакция: r_pq=5, qty=10 -> jobs=2
+    assert raw111["jobs_needed"] == 2
+    assert raw111["actual_runs"] == 2
+    # её сырьё 222 — чистое сырьё (лист)
+    raw222 = raw111["children"][0]
+    assert raw222["typeid"] == 222
+    assert raw222["produce"] is False
+    assert raw222["children"] == []
+    # 222: per_unit=4/5=0.8, exact=0.8*10=8 -> per_job=4, qty=4*2=8
+    assert raw222["qty"] == 8
+
+
+def test_nested_reaction_no_record_stays_leaf(db):
+    """Вложенная реакция без записи — лист (дефолт «закуплен», правило
+    «производство требует записи»)."""
+    _seed_reaction_chain(db)
+    dbm.upsert_blueprint(900, "reaction")   # запись только верхней реакции
+
+    tree = build_scenario_tree(bp_typeid=950, total_product_qty=10,
+                               me=0, bpc_max_runs=10)
+    raw111 = tree[0]["children"][0]
+    assert raw111["typeid"] == 111
+    assert raw111["produce"] is False        # лист, не узел реакции
+    assert raw111["children"] == []
+
+
+def test_nested_reaction_strategy_override(db):
+    """Явная стратегия переопределяет дефолт вложенного узла: нет записи
+    + стратегия True → вложенный reaction-узел строится."""
+    _seed_reaction_chain(db)
+    dbm.upsert_blueprint(900, "reaction")   # записи на 901 НЕТ
+
+    tree = build_scenario_tree(bp_typeid=950, total_product_qty=10,
+                               me=0, bpc_max_runs=10,
+                               strategy_map={111: True})
+    raw111 = tree[0]["children"][0]
+    assert raw111["activity"] == "reaction"
+    assert raw111["produce"] is True
+    assert raw111["has_bpc_record"] is False   # записи нет — сводки не будет
 
 # ==========================================
 # 4. Validation & depth limit

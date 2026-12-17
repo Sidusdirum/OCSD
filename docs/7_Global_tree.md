@@ -94,11 +94,11 @@ ceil-артефактах партий и завышенных закупках 
   get_reaction_products_for_materials. Явный выбор рецепта в UI не нужен:
   «1 БПЦ на предмет» принудительно в BpcDialog, на живых данных по одному
   рецепту на продукт;
-  КОРЕНЬ НАЙДЕН (17.12.2026): в БД попали nepublished-записи SDE-дампа
-  (2 рецепта на 1 реакцию) — импорт не фильтровал поле published.
-  Фикс — первый пункт плана 17.12.2026 (development.md §1:
-  setup_staticdata.py — load_types/load_blueprints); гард ORDER BY +
-  warning остаётся страховкой.
+  КОРЕНЬ НАЙДЕН И ЗАКРЫТ (17.12.2026): nepublished-записи SDE-дампа
+  попадали в БД (2 рецепта на 1 реакцию) — импорт не фильтровал поле
+  published. Фикс: setup_staticdata.py (load_types/load_blueprints —
+  только published-предметы; тесты test_setup_staticdata.py). Гард
+  ORDER BY + warning остаётся страховкой.
 - реакция-корень: build_scenario_tree → пустое дерево (устарел, не чиним).
 
 ---

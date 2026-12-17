@@ -49,7 +49,7 @@ def load_types(conn: sqlite3.Connection) -> Dict[str, int]:
 
     print(f"📂 Загрузка предметов из {TYPES_JSONL.name}...")
     rows = []
-    stats = _empty_stats("total", "loaded", "skipped")
+    stats = _empty_stats("total", "loaded", "skipped", "unpublished")
     errors = 0
 
     with TYPES_JSONL.open("r", encoding="utf-8-sig") as f:
@@ -60,6 +60,13 @@ def load_types(conn: sqlite3.Connection) -> Dict[str, int]:
                 continue
             try:
                 item = json.loads(line)
+                # published-фильтр (фикс 17.12.2026): в БД попадают
+                # ТОЛЬКО предметы с published=true. Иначе предмет и его
+                # чертёж/реакция не грузятся (корень бага «2 рецепта на
+                # 1 реакцию» — nepublished-записи дампа).
+                if item.get("published") is not True:
+                    stats["unpublished"] += 1
+                    continue
                 tid = item.get("_key")
                 name_obj = item.get("name")
                 if isinstance(name_obj, dict):
@@ -88,7 +95,13 @@ def load_types(conn: sqlite3.Connection) -> Dict[str, int]:
         )
         conn.commit()
 
-    print(f"✅ Загружено {stats['loaded']} предметов (пропущено {stats['skipped']}).")
+    print(f"✅ Загружено {stats['loaded']} предметов "
+          f"(пропущено {stats['skipped']}; unpublished {stats['unpublished']}).")
+    if stats["total"] and stats["unpublished"] >= stats["total"] * 0.9:
+        # Аномалия формата поля (например, 1/0 вместо true/false) —
+        # показываем сразу, чтобы фильтр не «съел» весь импорт молча.
+        print("⚠️ ВНИМАНИЕ: пропущено >=90% предметов по published — "
+              "проверь формат поля в дампе (ожидается true).")
     return stats
 
 
@@ -300,6 +313,17 @@ def load_blueprints(conn: sqlite3.Connection) -> Dict[str, int]:
     if not BLUEPRINTS_JSONL.exists():
         raise FileNotFoundError(f"Файл не найден: {BLUEPRINTS_JSONL}")
 
+    # published-фильтр (фикс 17.12.2026): чертёж = предмет; в БД попадают
+    # ТОЛЬКО чертежи published-предметов (иначе — nepublished-рецепты,
+    # корень бага «2 рецепта на 1 реакцию»). Источник множества — таблица
+    # items (заполнена load_types ДО вызова; порядок в main()).
+    published_ids = {row[0] for row in conn.execute("SELECT typeid FROM items")}
+    if not published_ids:
+        raise RuntimeError(
+            "Таблица items пуста — нарушен порядок импорта: "
+            "сначала load_types, потом load_blueprints."
+        )
+
     print(f"📂 Обработка чертежей из {BLUEPRINTS_JSONL.name}...")
 
     bp_rows: List[tuple] = []
@@ -310,6 +334,7 @@ def load_blueprints(conn: sqlite3.Connection) -> Dict[str, int]:
     stats = _empty_stats(
         "total_lines", "bps_loaded", "activities_loaded",
         "materials_loaded", "products_loaded", "skipped",
+        "unpublished_skipped",
     )
     errors = 0
     activities_found: Dict[str, int] = {a: 0 for a in ACTIVITIES_TO_LOAD}
@@ -325,6 +350,12 @@ def load_blueprints(conn: sqlite3.Connection) -> Dict[str, int]:
                 bp_typeid = bp.get("blueprintTypeID")
                 if bp_typeid is None:
                     stats["skipped"] += 1
+                    continue
+
+                # Чертёж nepublished-предмета не грузится: вместе с ним
+                # не попадают его activities/reactions/materials/products.
+                if bp_typeid not in published_ids:
+                    stats["unpublished_skipped"] += 1
                     continue
 
                 max_prod_limit = bp.get("maxProductionLimit")
@@ -404,6 +435,8 @@ def load_blueprints(conn: sqlite3.Connection) -> Dict[str, int]:
     print(f"✅ Активностей: {stats['activities_loaded']}")
     print(f"✅ Материалов: {stats['materials_loaded']}")
     print(f"✅ Продуктов: {stats['products_loaded']}")
+    print(f"⚠️ Пропущено чертежей (nepublished предмет): "
+          f"{stats['unpublished_skipped']}")
     print("\n📊 Активности (сколько чертежей с каждой):")
     for act in ACTIVITIES_TO_LOAD:
         n = activities_found.get(act, 0)

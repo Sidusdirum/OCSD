@@ -67,24 +67,28 @@ class ProductionTreeModel(QAbstractItemModel):
     def _bpc_summary(data: Dict[str, Any],
                      expanded: bool = False) -> Optional[str]:
         """
-        Сводка «как считается этот BPC» для РАЗВЁРНУТОЙ ветки (производим)
-        с пользовательской записью BPC: раны (джобы × ранов за джоб),
-        ME/TE копии, цена рана (свойство предмета, run_costs).
+        Сводка «как считается эта запись» для РАЗВЁРНУТОЙ ветки с
+        пользовательской записью:
+        - компонент: раны (джобы × ранов за джоб), ME/TE копии, цена рана;
+        - реакция: раны + цена рана (у реакций нет ME/TE).
 
         Свёрнутая ветка показывает qty/цены как обычно — сводка только
         для развёрнутого варианта. Возвращает текст или None — узел не
-        подходит (не развёрнут, нет своего BP, нет записи BPC).
+        подходит (не развёрнут, нет записи).
         """
-        if not expanded or not data.get("has_own_bp"):
+        if not expanded or not data.get("has_bpc_record"):
             return None
-        if not data.get("has_bpc_record"):
+        run_price = data.get("run_price") or 0.0
+        if data.get("activity") == "reaction":
+            runs = data.get("actual_runs") or 0
+            return f"{runs} runs; {run_price:,.0f} ISK/run"
+        if not data.get("has_own_bp"):
             return None
         jobs = data.get("jobs_needed") or 0
         runs = data.get("actual_runs") or 0
         max_runs = data.get("max_runs") or 1
         me = data.get("me") or 0
         te = data.get("te") or 0
-        run_price = data.get("run_price") or 0.0
         parts = [
             f"{runs} runs = {jobs} jobs × {max_runs}",
             f"ME {me}, TE {te}",
@@ -192,7 +196,10 @@ class ProductionTreeModel(QAbstractItemModel):
             return ""
 
         if role == Qt.ForegroundRole and col == 0 and summary:
-            # Синее имя — конвенция «есть запись BPC» (как в браузере).
+            # Цвет имени = конвенция «есть запись»: компоненты — синий,
+            # реакции — AccentColorReaction (17.12.2026).
+            if node.data.get("activity") == "reaction":
+                return QColor(PALETTE["AccentColorReaction"])
             return QColor(PALETTE["AccentColorBlue"])
 
         if role == Qt.UserRole + 1:

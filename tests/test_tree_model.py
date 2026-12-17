@@ -49,3 +49,18 @@ def test_bpc_summary_conditions():
         _node(has_bpc_record=False), expanded=True) is None
     # поля отсутствуют (дефолтные узлы) — сводки нет
     assert ProductionTreeModel._bpc_summary({}, expanded=True) is None
+
+
+def test_bpc_summary_reaction():
+    """Сводка реакции: раны + цена рана (ME/TE у реакций нет)."""
+    rxn = {
+        "produce": True, "activity": "reaction", "has_bpc_record": True,
+        "actual_runs": 5, "jobs_needed": 5, "run_price": 12.0,
+    }
+    assert ProductionTreeModel._bpc_summary(rxn, expanded=True) == \
+        "5 runs; 12 ISK/run"
+    # нет записи реакции — сводки нет
+    assert ProductionTreeModel._bpc_summary(
+        {**rxn, "has_bpc_record": False}, expanded=True) is None
+    # свёрнутая ветка — сводки нет
+    assert ProductionTreeModel._bpc_summary(rxn, expanded=False) is None

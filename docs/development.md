@@ -10,23 +10,18 @@
 
 ## 1. Статус
 
-- СРОЧНО — ПЕРВЫЙ ПУНКТ 17.12.2026: фильтр `published` при импорте SDE.
-  Баг (найден 16.12.2026 ночью): в БД попали **2 рецепта на 1 реакцию** —
-  корень гарда «несколько BP на реакцию» (7_Global_tree.md §4): в
-  SDE-дампе есть nepublished-записи, а импорт их не фильтрует.
-  Фикс — `scripts/setup_staticdata.py`:
-  ① `load_types` — пропускать предметы с `published != true` (поле из
-  types.jsonl; счётчик + печать пропущенных, чтобы аномалия формата
-  поля была видна сразу);
-  ② `load_blueprints` — пропускать чертежи, чей typeid не входит в
-  множество published-предметов (чертёж = предмет; вместе с чертежом
-  не попадают его activities/reactions/materials/products). Порядок
-  вызовов уже верный (load_types → load_blueprints); множество
-  published передавать в load_blueprints.
-  Проверка: пересоздать SDE (setup_sql + setup_staticdata), запрос
-  «сколько reaction-BP производят каждый продукт» — должен быть пуст;
-  живая проверка реакции, на которой ловился баг. Гард
-  ORDER BY + warning (db_manager) остаётся как страховка.
+- published-фильтр при импорте SDE — РЕШЕНО (17.12.2026, первый пункт
+  дня). Баг (найден 16.12.2026): в БД попали **2 рецепта на 1 реакцию**
+  (корень гарда «несколько BP на реакцию», 7_Global_tree.md §4) —
+  nepublished-записи SDE-дампа не фильтровались. Фикс —
+  `scripts/setup_staticdata.py`: load_types грузит только предметы с
+  published=true (счётчик + печать; предупреждение, если по published
+  пропущено ≥90% — аномалия формата поля); load_blueprints грузит
+  только чертежи published-предметов (источник множества — таблица
+  items; при пустой таблице — RuntimeError, порядок импорта защищён).
+  Тесты: test_setup_staticdata.py (4 шт., synthetic-мир). Осталась
+  живая проверка: пересоздать SDE и запрос мультипличности reaction-BP
+  по продукту должен стать пустым + реакция, на которой ловился баг.
 - HEAD репо: Build 20261211.0.4 (обновляет пользователь; ассистент не
   пушит и не коммитит).
 - Рефакторинг модели данных завершён: production_plan / blueprint /
@@ -125,7 +120,51 @@
   записи BPC — закуплен (производство требует BPC; правило едино для
   редактора и пула — tree_builder). Поля узла te / has_bpc_record /
   run_price. Тесты: test_tree_model.py, test_tree_builder_nodes.py.
-- Тесты: 172 passed + 1 skip (ESI-интеграционный, скипается без secrets).
+- Реакции в дереве — тот же режим, что у компонентов (17.12.2026):
+  запись reaction есть → ветка разворачивается, сводка «N runs;
+  P ISK/run» (ME/TE у реакций нет), имя AccentColorReaction (#b388ff —
+  новый ключ палитры); нет записи → ветка не разворачивается, дефолт
+  «закуплен» (как у компонентов; гард в _handle_tree_toggle
+  расширен). Поля узла has_bpc_record + run_price (run_costs,
+  activity='reaction'). Тесты: test_tree_builder_nodes (+2),
+  test_tree_model (+1); сиды reaction-тестов дополнены записями.
+- Deep-реакции + неттинг цепочек в пуле (17.12.2026): сырьё реакции с
+  рецептом И производством (запись reaction / явная стратегия) — вложенный
+  reaction-узел (рекурсия до depth_limit, visited по recipe-BP); сырьё без
+  рецепта / без записи — лист. Пул: сырьё батча, у которого есть свой
+  батч, НЕ закупается (интермедиат не двойным счётом). Отображение/гарды
+  общие для реакций (фиолетовая сводка, гард без записи). Тесты:
+  test_deep_reaction_expansion, test_nested_reaction_no_record_stays_leaf,
+  test_nested_reaction_strategy_override,
+  test_chain_netting_intermediate_not_purchased.
+- Движок глобального неттинга (17.12.2026, шаг 1): `src/core/global_netting.py`
+  — `compute_global_netting(region_id) -> GlobalNettingReport`. Пересчёт из
+  per-plan деревьев (build_scenario_tree): потребность пулится по планам,
+  сплит закуп/производство — Вариант 1 (запись + ≥1 план производит; купивший
+  план — закуп), каскад сырья от ёмкости родителя (capacity), излишек =
+  capacity − потребность. Выход: produce_list (demand/capacity/surplus/jobs/
+  runs + ISK: run_cost/material_cost), buy_list (qty/price/ISK), surpluses,
+  levels. Invention-входы (датакоры/декриптор) — в buy_list. Баг-фиксы при
+  тестах: сырьё не берётся из by_plan глубже уровня 1 (двойной счёт с
+  каскадом); производственные параметры (cap_per_job/max_runs) — только с
+  производимых узлов (лист-закуп не схлопывает ёмкость в 1). Тесты:
+  test_global_netting (3: базовый неттинг+излишек, Вариант 1, реакция).
+  UI-вкладка «Netting» готова (17.12.2026): `src/gui/pages/netting_page.py`
+  — две таблицы (Производство: потребность/ёмкость/излишек/раны + ISK
+  произв./мат./итого; Закупка: кол-во/цена/ISK), колонка Категория +
+  сортировка категория→имя, фильтров нет (переезд в новый UI); вкладка в
+  сайдбаре (Industry), refresh при переключении. Offscreen smoke поймал и
+  починил баги UI (setEditable у QTableWidgetItem, setTextAlignment двумя
+  аргументами).
+- Склад (шаг 2, ядро — стоимость излишков, 17.12.2026): стоимость излишка =
+  `излишек × min_sell_price × (1 − sales_tax − broker_fee)` (sell-стратегия,
+  те же ставки app_settings, что в profit.py). В движке: `ProduceItem.
+  surplus_value_isks` + `GlobalNettingReport.total_surplus_value_isks`; в UI:
+  колонка «ISK излишка» (мятная при >0) + итог склада в заголовке секции
+  «Производство». Тест: test_surplus_value_sell_with_taxes. Осталось (по
+  целям пользователя): метрика эффективности пула + sold-учёт в глобальной
+  маржинальности — уточнить у пользователя.
+- Тесты: 187 passed + 1 skip (ESI-интеграционный, скипается без secrets).
 - Следующая фаза: **Global-tree** (детали — `7_Global_tree.md`).
 
 ## 2. Как работаем (процесс)
@@ -174,6 +213,31 @@ bpc_cost; строка BPC в редакторе вместо комбо, legacy
 удалён. Plan-CRUD compat (bpc_management) — на чистке 16.12.2026
 удалён (GUI переведён на нативный API).
 
+### Global-netting + Склад (часть scope фазы 7) — В РАБОТЕ (17.12.2026)
+Движок глобального неттинга пула + склад-отчёт производственных излишков.
+Решения (подтверждены пользователем 17.12.2026):
+- **Склад = stateless-отчёт fizических излишков** пула после глобального
+  неттинга: по каждому компоненту/реакции `произведено (ёмкость) −
+  потреблено = остаток`. Ручного ввода НЕТ. Сгоревшие попытки T2 (floor)
+  НЕ включаются — это стоимость, она уже в марже. Цели: (а) sold-остатки
+  → в глобальную маржинальность; (б) метрика эффективности пула.
+- **Очередь**: сначала движок глобального неттинга (излишек корректен
+  только на уровне пула), склад — надстройка над ним.
+- **Движок**: пересчёт из SDE-BOM (не per-plan деревья); уровни (BFS);
+  потребность пулится по планам; решение закуп/производство — **Вариант 1**
+  (уважаем стратегию: компонент производится, если есть запись И ≥1 план
+  его производит; пулится потребность производящих планов; план, купивший
+  компонент, остаётся закупом). Per-plan стратегия/гард записей сохранены.
+- **Каскад сырья — от ёмкости производства** (capacity), не от потребности.
+- **Выход**: таблица закуп/производство — кол-во + ISK с разбивкой
+  (цена производства / цена материалов); излишки по компонентам.
+- **UI**: отдельная вкладка «Netting» в сайдбаре; группировка по категориям
+  SDE.
+- **Шаг 1** — движок + базовое отображение (qty + ISK) — ГОТОВ (17.12.2026);
+  **шаг 2** — склад: стоимость излишков (sell − налоги) — ГОТОВ; sold в
+  маржу + метрика эффективности — ОТЛОЖЕНО до переезда в новый GUI
+  (решение пользователя 17.12.2026).
+
 ### После Global-tree
 - Чистка — ВЫПОЛНЕНА (16.12.2026): console_ui, bpc_management,
   apply_scenario/build_production_tree, set_active_plan/get_active_plan,
@@ -220,9 +284,12 @@ bpc_cost; строка BPC в редакторе вместо комбо, legacy
 6. ME-бонус структур — свойство ПЛАНА (ключ structure_me_bonus_key в
    production_plan), применяется после ME BPC только к материалам корня.
    Per-node ME — отдельная будущая история.
-7. Реакции не рекурсятся вглубь (сырьё — листья); пулятся на уровне
-   пула (aggregate), пер-план деревья не трогаются. Реакция-корень —
-   BROKEN, устарел, не чиним.
+7. Реакции: deep expansion (17.12.2026) — сырьё реакции с reaction-
+   рецептом и производством (запись reaction или явная стратегия True) —
+   вложенный reaction-узел (рекурсия до depth_limit); сырьё без рецепта /
+   без записи — закупочный лист. Пулинг на уровне пула (aggregate), с
+   неттингом цепочек: сырьё, у которого есть свой батч, не закупается.
+   Реакция-корень — BROKEN, устарел, не чиним.
 8. BPO/BPC — метаданные/концепт; расчёты по kind НЕ ветвятся. Учёт
    остатков (расход) BPC — вне scope ядра.
 9. Копирование — вне scope (цена мала, не влияет на маржу).
@@ -316,16 +383,17 @@ bpc_cost; строка BPC в редакторе вместо комбо, legacy
 
 ## 6. Тесты
 
-`python -m pytest tests/ -v` — ожидается всё зелёное (сейчас 172 passed +
+`python -m pytest tests/ -v` — ожидается всё зелёное (сейчас 187 passed +
 1 skip). Общая фикстура `db` (три временные БД Main/SDE/Market) — в
 `conftest.py`; прямой коннект к тестовой БД — `tests/db_helpers.py::
 connect_test_db` (Main + ATTACH SDE/Market, unqualified-запросы работают
 как до разделения).
 Файлы: test_db_manager (+step2/step3), test_invention, test_plan_volume,
-test_tree_builder (+_nodes), test_tree_model, test_profit,
-test_aggregate (+_reactions), test_blueprints, test_blueprint_browser,
-test_bpc_dialog, test_job_costs, test_structure_bonus,
-test_run_model_ceil, test_esi_client, test_debug_console.
+test_tree_builder (+_nodes), test_tree_model, test_setup_staticdata,
+test_profit, test_aggregate (+_reactions), test_blueprints,
+test_blueprint_browser, test_bpc_dialog, test_job_costs,
+test_structure_bonus, test_run_model_ceil, test_esi_client,
+test_debug_console.
 Ручная проверка: main.py → отладочная панель (DEBUG) → план → tree build →
 report #N → DONE; логи кидаются разработчику для сверки.
 Живая верификация: T1 (Mobile Tractor Unit — ME exception) и T2 (LCFDE II —

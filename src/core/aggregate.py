@@ -376,6 +376,13 @@ def _apply_reaction_pooling(
                 del pool.purchases[tid]
 
     # --- 2. build one pool batch per reaction product
+    # Неттинг цепочек (17.12.2026): сырьё, которое само является
+    # требуемым продуктом реакции (есть свой батч), НЕ закупается — его
+    # производит собственный батч. Иначе пул двойным счётом учитывает
+    # интермедиат (произведённый из сырья + купленный для родителя).
+    # Реакции в SDE ацикличны; при цикле сырьё просто не закупается.
+    produced_ids = set(demand.keys())
+
     pool_raw_cost = 0.0
     run_cost_total = 0.0
     for tid, need in sorted(demand.items()):
@@ -395,6 +402,14 @@ def _apply_reaction_pooling(
             exact = per_unit * need
             per_run = math.ceil(exact / runs)
             qty = per_run * runs
+            if raw_id in produced_ids:
+                # интермедиат: производится собственным батчем — не закуп
+                log.debug(
+                    "reaction pooling: raw %s of batch %s is a produced "
+                    "intermediate - not purchased (chain netting)",
+                    raw_id, tid,
+                )
+                continue
             batch_raw[raw_id] = qty
             pool_raw_cost += qty * unit_of(raw_id)
             _add_purchase(pool, raw_id, qty, unit_of(raw_id))

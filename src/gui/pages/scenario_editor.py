@@ -893,12 +893,16 @@ class ScenarioEditorPage(QWidget):
 
         typeid = node.data["typeid"]
 
-        # Гард (16.12.2026): ветка без записи BPC не разворачивается —
-        # производство требует BPC (создай запись в браузере/диалоге).
+        # Гард (16.12.2026): ветка без записи не разворачивается —
+        # производство требует записи (компонент: BPC, реакция:
+        # reaction-запись; создай в браузере/диалоге).
         # Свернутое состояние придёт сигналом collapsed через setExpanded.
-        if expanded and node.data.get("has_own_bp") \
-                and not node.data.get("has_bpc_record"):
-            _debug(f"expand blocked: no BPC record for {typeid}")
+        node_data = node.data
+        is_production_node = node_data.get("has_own_bp") or \
+            node_data.get("activity") == "reaction"
+        if expanded and is_production_node \
+                and not node_data.get("has_bpc_record"):
+            _debug(f"expand blocked: no record for {typeid}")
             self.tree_view.setExpanded(index, False)
             return
 

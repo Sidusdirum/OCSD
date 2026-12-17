@@ -7,6 +7,7 @@ from src.gui.pages.overview import OverviewPage
 from src.gui.pages.scenario_editor import ScenarioEditorPage
 from src.gui.pages.settings_page import SettingsPage
 from src.gui.pages.blueprints_page import BlueprintsPage
+from src.gui.pages.netting_page import NettingPage
 from src.gui.window_chrome import enable_dark_title_bar
 from src.gui.debug_console import DebugConsole, install_debug_logging, setup_core_logging
 
@@ -100,6 +101,10 @@ class MainWindow(QMainWindow):
         self.btn_blueprints.setProperty("class", "SidebarBtn")
         self.btn_blueprints.setCheckable(True)
 
+        self.btn_netting = QPushButton("Netting")
+        self.btn_netting.setProperty("class", "SidebarBtn")
+        self.btn_netting.setCheckable(True)
+
         lbl_industry = QLabel("Industry")
         lbl_industry.setProperty("class", "SidebarGroup")
 
@@ -107,6 +112,7 @@ class MainWindow(QMainWindow):
         sidebar_layout.addWidget(self.btn_overview)
         sidebar_layout.addWidget(self.btn_scenarios)
         sidebar_layout.addWidget(self.btn_blueprints)
+        sidebar_layout.addWidget(self.btn_netting)
 
         lbl_trade = QLabel("Trade")
         lbl_trade.setProperty("class", "SidebarGroup")
@@ -129,6 +135,7 @@ class MainWindow(QMainWindow):
         self.page_editor = ScenarioEditorPage()
         self.page_settings = SettingsPage()
         self.page_blueprints = BlueprintsPage()
+        self.page_netting = NettingPage()
 
         # Связываем Овервью с Редактором
         self.page_overview.scenario_selected.connect(self._open_scenario_editor)
@@ -138,6 +145,7 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self.page_editor)
         self.stack.addWidget(self.page_settings)
         self.stack.addWidget(self.page_blueprints)
+        self.stack.addWidget(self.page_netting)
 
         body_layout.addWidget(self.stack)
         root_layout.addWidget(body_widget)
@@ -154,6 +162,7 @@ class MainWindow(QMainWindow):
         self.btn_scenarios.clicked.connect(lambda: self._switch_page(1, "Industry | Scenarios | New"))
         self.btn_settings.clicked.connect(lambda: self._switch_page(2, "Settings"))
         self.btn_blueprints.clicked.connect(lambda: self._switch_page(3, "Industry | Blueprints"))
+        self.btn_netting.clicked.connect(lambda: self._switch_page(4, "Industry | Netting"))
 
         self._switch_page(1, "Industry | Scenarios | New")
         self.btn_scenarios.setChecked(True)
@@ -163,7 +172,7 @@ class MainWindow(QMainWindow):
         self.nav_label.setText(nav_text)
 
         for btn in (self.btn_overview, self.btn_scenarios,
-                    self.btn_blueprints, self.btn_settings):
+                    self.btn_blueprints, self.btn_netting, self.btn_settings):
             btn.setChecked(False)
 
         if index == 0:
@@ -174,6 +183,8 @@ class MainWindow(QMainWindow):
             self.btn_settings.setChecked(True)
         elif index == 3:
             self.btn_blueprints.setChecked(True)
+        elif index == 4:
+            self.btn_netting.setChecked(True)
 
         if index == 0:
             self.btn_overview.setChecked(True)
@@ -182,6 +193,8 @@ class MainWindow(QMainWindow):
             self.page_settings.refresh()  # reload settings values on switch
         elif index == 3:
             self.page_blueprints.refresh()  # reload BPC records on switch
+        elif index == 4:
+            self.page_netting.refresh()  # recompute global netting on switch
 
     def _open_scenario_editor(self, scenario_id: int):
         """Переключается на редактор и загружает выбранный сценарий."""
