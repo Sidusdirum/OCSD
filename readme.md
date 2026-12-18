@@ -1,1 +1,1 @@
-Калькулятор производства EVE Online. Запуск: см. `docs/ocsd.md`
+EVE Online industry calculator.

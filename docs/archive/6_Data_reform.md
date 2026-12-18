@@ -7,7 +7,7 @@ dev-цикл: сейчас `setup_sql` дропает ВСЕ таблицы (и 
 обновлять SDE/market, **не трогая пользовательские данные**.
 
 Статус: **ЗАВЕРШЕНА** (код + тесты + живая верификация пройдена). Принципы и
-грабли — `development.md`; текущая архитектура — `ocsd.md`; предшественник —
+грабли — `../development.md`; текущая архитектура — `ocsd.md`; предшественник —
 `archive/5_Run_model.md` (ран-модель, закрыта).
 
 > **Порядок (решение).** Data-reform — **фаза 6**, делается **до** Global-tree
@@ -31,13 +31,13 @@ dev-цикл: сейчас `setup_sql` дропает ВСЕ таблицы (и 
 - изменение схемы/семантики таблиц (только разделение по файлам, таблицы не
   переизобретаем);
 - Global-tree (склад / неттинг / Blueprints UI) — отдельная фаза 7;
-- чистка compat-слоя — «После Global-tree» (`development.md` §1).
+- чистка compat-слоя — «После Global-tree» (`../development.md` §1).
 
 ---
 
 ## 2. Текущее состояние (одна БД)
 
-`Blueprints.sqlite` — все таблицы в одном файле (`data/sql/`):
+`Blueprints.sqlite` — все таблицы в одном файле (`../../data/sql`):
 
 | Категория | Таблицы |
 |---|---|
@@ -60,7 +60,7 @@ dev-цикл: сейчас `setup_sql` дропает ВСЕ таблицы (и 
 | **SDE.sqlite** | items, blueprints, blueprint_activities/products/materials, regions, solar_systems, item_groups/categories, decryptors | read-only (пересоздаётся `setup_staticdata`) |
 | **Market.sqlite** | price_snapshots (снапшоты по времени) | **read-write** — приложение пишет снапшоты в процессе (история/динамика); `setup_marketdata` — первичный импорт |
 
-Пути: `data/sql/Main.sqlite`, `data/sql/SDE.sqlite`, `data/sql/Market.sqlite`.
+Пути: `../../data/sql/Main.sqlite`, `data/sql/SDE.sqlite`, `data/sql/Market.sqlite`.
 
 ---
 
@@ -105,13 +105,13 @@ dev-цикл: сейчас `setup_sql` дропает ВСЕ таблицы (и 
 | запросы (`db_manager`) | JOIN'ы работают через ATTACH без переписывания (имена уникальны) |
 | tests | db-фикстуры: три БД или производные пути |
 | миграция | пользовательские данные `Blueprints.sqlite` → `Main.sqlite` |
-| docs | `ocsd.md` §2 (структура), §3 (модель данных), §8 (порядок запуска); `development.md` §1/§5 |
+| docs | `../ocsd.md` §2 (структура), §3 (модель данных), §8 (порядок запуска); `development.md` §1/§5 |
 
 ---
 
 ## 6. Порядок работ
 
-Принцип: каждый шаг — с прогоном `pytest tests/` до/после (правило `development.md` §2).
+Принцип: каждый шаг — с прогоном `pytest tests/` до/после (правило `../development.md` §2).
 
 1. **Connection + setup (обратная совместимость):** `get_connection` ATTACH-ит три
    БД; инициализация создаёт три. На этом шаге допустимо оставить производные пути
@@ -121,7 +121,7 @@ dev-цикл: сейчас `setup_sql` дропает ВСЕ таблицы (и 
 3. **Тест-инфраструктура:** производные пути (решение §8.2) — SDE/Market от
    базового DIR; обновить фикстуры.
 4. **Main.sqlite:** пересоздать начисто (миграция не нужна — решение §8.5).
-5. **Docs:** `ocsd.md` (структура / модель данных / порядок запуска),
+5. **Docs:** `../ocsd.md` (структура / модель данных / порядок запуска),
    `development.md` (§1 фаза, §5 тесты).
 
 ---

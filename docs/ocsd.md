@@ -2,79 +2,66 @@
 
 ## 1. Цель проекта
 
-Калькулятор производства и торговли в EVE Online.
+Калькулятор производства в EVE Online - потоковая парадигма в обложке MRP/BOM.
 Текущий этап: десктопное GUI-приложение с полным SDE, ценами Fuzzwork,
 планами производства (T1 manufacturing / T2 через инвент / реакции),
 поузловым расчётом себестоимости, пул-агрегацией («завод») и отладочной
 панелью логирования.
 
-История (кратко): рефакторинг модели данных завершён; фаза Run-model
-(ран-центричная модель, run_price per-activity) завершена; объём плана —
-единый источник invention.derive_plan_volume (PlanVolume), общий для
-редактора, profit.py и агрегатора; настройки (налоги, ME-бонусы структур,
-Skills & Implants) и мультипликативная формула шанса инвента приняты на
-живых данных. Фаза Data-reform (разделение единой БД на Main/SDE/Market)
-реализована (код + тесты). Статус и план — development.md.
+История (кратко): рефакторинг модели данных, Run-model, Data-reform (три
+БД), Global-tree-plus и глобальный неттинг завершены. Объём плана — единый
+источник `invention.derive_plan_volume` (PlanVolume), общий для редактора,
+profit.py и агрегатора. Текущий статус и следующий шаг — `NOW.md`;
+хронология — `CHANGELOG.md`.
 
 ## 2. Структура проекта
 
     OCSD_Flow/
     ├── main.py                      # Точка входа (PySide6)
-    ├── assets/fonts/                # Roboto-Regular.ttf, Roboto-Medium.ttf
+    ├── assets/fonts/                # Шрифты для UI
     ├── scripts/
     │   ├── setup_sql.py             # Схема трёх БД (Main/SDE/Market; decryptors захардкожены)
     │   ├── setup_staticdata.py      # Загрузка SDE (JSONL → нормализованные таблицы)
     │   ├── setup_marketdata.py      # Загрузка цен Fuzzwork
     │   └── setup_icons.py           # Скачивание иконок EVE
-    ├── tests/                       # pytest: core-модули (152 теста + 1 skip)
-    │   ├── test_db_manager.py
-    │   ├── test_db_manager_step2.py
-    │   ├── test_db_manager_step3.py  # update_production_plan
-    │   ├── test_invention.py
-    │   ├── test_plan_volume.py       # derive_plan_volume (единый источник)
-    │   ├── test_tree_builder.py
-    │   ├── test_tree_builder_nodes.py
-    │   ├── test_profit.py
-    │   ├── test_aggregate.py
-    │   ├── test_blueprints.py
-    │   ├── test_job_costs.py
-    │   ├── test_run_model_ceil.py
-    │   ├── test_structure_bonus.py
-    │   ├── test_esi_client.py
-    │   ├── test_debug_console.py
+    ├── tests/                       # pytest: см. список тестов development.md §4
     │   └── db_helpers.py            # ATTACH-хелпер (прямые коннекты тестов)
     ├── docs/
-    │   ├── development.md           # План разработки (хаб): статус, фазы, Known Issues
+    │   ├── NOW.md                   # Статус и следующий шаг (читать всегда)
+    │   ├── AGENTS.md                # Протокол чтения доков
     │   ├── ocsd.md                  # Этот файл (архитектура)
-    │   ├── 6_Data_reform.md         # Дизайн-док фазы 6 (следующая)
-    │   ├── 7_Global_tree.md         # Дизайн-док фазы 7
-    │   ├── 7_Global-tree-plus.md    # UI цен ранов и МЕ компонентов/реакций
-    │   ├── esi.md                   # План ESI-клиента (самодостаточный)
-    │   ├── skills.md                # Роли и правила совместной работы
-    │   ├── te.md                    # Заметки разработчика по расчету времени производства и Time Efficiency (разраб скажет, когда изучить)
-    │   ├── run_price.md             # Заметки разработчика по автоматическому расчету run_price (разраб скажет, когда изучить)
-    │   └── archive/                 # Доки завершённых фаз (не читать)
+    │   ├── development.md           # Процесс + Ключевые решения + Known Issues
+    │   ├── CHANGELOG.md             # Хронология «сделано» по датам
+    │   ├── esi.md / skills.md / te.md / run_price.md
+    │   ├── phases/                  # Активные / отложенные фазы
+    │   │   ├── 7_Global_tree.md     # deferred: слои компонентов
+    │   │   └── 8_MRP_netting.md     # active: remainder deep-chain MRP
+    │   └── archive/                 # Завершённые фазы (не читать)
     ├── src/
     │   ├── core/
     │   │   ├── tree_builder.py      # Per-node дерево производства (+ цены узлов)
     │   │   ├── invention.py         # Инвент: чистые функции + БД-обёртка;
     │   │   │                        #   derive_plan_volume — единый источник объёма
     │   │   ├── profit.py            # Экономика плана (material/bpc/jobs/revenue)
-    │   │   ├── aggregate.py         # Пул активных планов → PoolReport (invention-aware)
+    │   │   ├── aggregate.py         # Пул активных планов → PoolReport
+    │   │   ├── global_netting.py    # Глобальный неттинг (Фазы A/B); compute_global_netting
     │   │   └── blueprints.py        # Менеджер пользовательских чертежей и планов
     │   ├── db/
     │   │   ├── db_manager.py        # Все запросы; commit в get_connection
     │   │   └── market.py            # Цены и регионы
     │   ├── gui/
-    │       ├── main_window.py       # Окно, сайдбар, отладочная панель
-    │       ├── debug_console.py     # Лог-панель (logging handler для Qt)
-    │       ├── theme.py / style_loader.py / window_chrome.py / styles/
-    │       ├── models/tree_model.py # QTreeView модель (5 колонок с ценами)
-    │       ├── dialogs/new_bpc.py   # Создание BPC
-    │       └── pages/
-    │           ├── overview.py      # Пул-отчёт (PoolReport) + список планов
-    │           ├── scenario_editor.py # Редактор планов (per-plan UI, T1+T2)
-    │           └── settings_page.py # Глобальные настройки (налоги, бонусы)
+    │   │   ├── main_window.py       # Окно, сайдбар, отладочная панель
+    │   │   ├── debug_console.py     # Лог-панель (logging handler для Qt)
+    │   │   ├── theme.py / style_loader.py / window_chrome.py / styles/ # Стиль UI
+    │   │   ├── models/tree_model.py # QTreeView модель (5 колонок с ценами)
+    │   │   ├── dialogs/new_bpc.py   # Создание BPC
+    │   │   └── pages/
+    │   │       ├── overview.py      # Пул-отчёт (PoolReport) + список планов
+    │   │       ├── blueprints_page.py # Вкладка Blueprints (создание, редактирование, обзор BPC)
+    │   │       ├── scenario_editor.py # Редактор планов (per-plan UI, T1+T2+reaction)
+    │   │       ├── netting_page.py  # Вкладка Netting (производство / закупка)
+    │   │       └── settings_page.py # Глобальные настройки (налоги, бонусы)
+    │   ├── gui-flat/                # Шаблон нового UI (sample.py) — переезд после deep-chain MRP
     │   └── esi/                     # ESI-клиент (async, ETag-кеш)
     └── data/
         ├── sql/Main.sqlite          # Пользовательские данные (планы/BPC/настройки)
@@ -645,34 +632,27 @@ tests/test_aggregate_reactions.py.
 setup_staticdata / setup_marketdata ОТДЕЛЬНО от setup_sql НЕ трогает
 Main.sqlite — планы / BPC / run_costs / настройки остаются живы.
 
-## 9. Известные ограничения / Known Issues
+## 9. Известные ограничения
 
-Полный список грабель и решений — docs/development.md §5; читать перед правками.
-Ключевые:
+Полный список граблей и решений — `development.md` §5 (канонический дом;
+читать перед правками).
 
-- Время производства — только по корневому чертежу (time_seconds в
+Архитектурные ограничения верхнего уровня (не грабли, а осознанные рамки):
+
+- Время производства — только по корневому чертежу (`time_seconds` в
   себестоимость не входит).
-- Стратегия глобальна по typeid (не по пути в дереве).
-- Реакции — узлы manufacturing-деревьев, не рекурсятся вглубь (сырьё —
-  листья); реакция-корень BROKEN (устарел, не чиним).
-- cost_bpc аддитивно включает bpc_cost компонентных BPC (без налога);
-  разбивка attempt_cost инвента — поля в VirtualT2BPC / ProfitReport.
-- Конкретный id T1 BPC в plan_invention не хранится — при загрузке
-  T2-плана запись резолвится по предмету («1 БПЦ на предмет»; колонка
-  t1_bpc_id отложена).
-- Совместимый слой bpc_management («сценарии») УДАЛЁН (чистка
-  16.12.2026): GUI переведён на нативный API (blueprints.py + db_manager).
-- Формула шанса инвента мультипликативная: base × (1 + skills) × dec_mult
-  (живая сверка: 73.1%).
+- Стратегия компонентов глобальна по `typeid` (не по пути в дереве).
+- `cost_bpc` аддитивно включает `bpc_cost` компонентных BPC (без налога);
+  разбивка `attempt_cost` инвента — поля в `VirtualT2BPC` / `ProfitReport`.
 - Перебор при неполном заполнении джобы (и остаток T1 BPC после floor) —
   «в никуда», консервативно осознанно.
-- Декрипторы захардкожены в setup_sql; защита — тест-эталон + будущий
+- Декрипторы захардкожены в `setup_sql`; защита — тест-эталон + будущий
   SDE-импорт.
+
+Детали `base_cost→bpc_cost`, «1 БПЦ на предмет», ATTACH read-only,
+published-фильтра, ME/TE-гардов реакций и др. — `development.md` §5.
 
 ## 10. Дорожная карта (фазы)
 
 Полная карта фаз, решения и Known Issues — docs/development.md (§3, §5).
-Кратко: Run-model (завершена) → Data-reform (завершена, 6_Data_reform.md) →
-Global-tree-plus (завершена, 7_Global-tree-plus.md) → **Global-tree
-(следующая, 7_Global_tree.md)** → чистка compat-слоя. Импорт SDE — в
-будущее; реакции как корень — устарели.
+Кратко: **Global-tree → чистка при необходимости → миграция в новый GUI (`src/gui-flat/`).
