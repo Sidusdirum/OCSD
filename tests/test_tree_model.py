@@ -11,7 +11,16 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE_DIR))
 
-from src.gui.models.tree_model import ProductionTreeModel
+from src.gui_flat.models.tree_model import ProductionTreeModel, _format_isd
+
+
+def test_format_isd():
+    """Цены — до сотых, даже если 00 (запрос 18.12.2026)."""
+    assert _format_isd(1234.5) == "1,234.50"
+    assert _format_isd(0) == "0.00"
+    assert _format_isd(1234567) == "1,234,567.00"
+    assert _format_isd(None) == ""
+    assert _format_isd("x") == ""
 
 
 def _node(**over):
@@ -26,29 +35,29 @@ def _node(**over):
 
 
 def test_bpc_summary_format():
-    # сводка только для РАЗВЁРНУТОЙ ветки (производим + есть запись BPC)
-    summary = ProductionTreeModel._bpc_summary(_node(), expanded=True)
+    # сводка для узла с записью BPC (раскрытие не важно — 18.12.2026)
+    summary = ProductionTreeModel._bpc_summary(_node())
     assert summary == ("60 runs = 3 jobs × 20; ME 5, TE 20; "
                        "50,000 ISK/run")
 
 
 def test_bpc_summary_zero_run_price():
-    summary = ProductionTreeModel._bpc_summary(
-        _node(run_price=0.0), expanded=True)
+    summary = ProductionTreeModel._bpc_summary(_node(run_price=0.0))
     assert summary.endswith("0 ISK/run")
 
 
 def test_bpc_summary_conditions():
-    # свёрнутая ветка — qty/цены как обычно, сводки нет
-    assert ProductionTreeModel._bpc_summary(_node(), expanded=False) is None
+    # сводка НЕ зависит от раскрытия ветки (18.12.2026): производимый
+    # компонент со сводкой и в свёрнутом виде (синий + сводка)
+    assert ProductionTreeModel._bpc_summary(_node()) is not None
     # нет своего BP (реакция / закупной лист) — сводки нет
     assert ProductionTreeModel._bpc_summary(
-        _node(has_own_bp=False), expanded=True) is None
+        _node(has_own_bp=False)) is None
     # нет записи BPC в базе — сводки нет
     assert ProductionTreeModel._bpc_summary(
-        _node(has_bpc_record=False), expanded=True) is None
+        _node(has_bpc_record=False)) is None
     # поля отсутствуют (дефолтные узлы) — сводки нет
-    assert ProductionTreeModel._bpc_summary({}, expanded=True) is None
+    assert ProductionTreeModel._bpc_summary({}) is None
 
 
 def test_bpc_summary_reaction():
@@ -57,10 +66,7 @@ def test_bpc_summary_reaction():
         "produce": True, "activity": "reaction", "has_bpc_record": True,
         "actual_runs": 5, "jobs_needed": 5, "run_price": 12.0,
     }
-    assert ProductionTreeModel._bpc_summary(rxn, expanded=True) == \
-        "5 runs; 12 ISK/run"
+    assert ProductionTreeModel._bpc_summary(rxn) == "5 runs; 12 ISK/run"
     # нет записи реакции — сводки нет
     assert ProductionTreeModel._bpc_summary(
-        {**rxn, "has_bpc_record": False}, expanded=True) is None
-    # свёрнутая ветка — сводки нет
-    assert ProductionTreeModel._bpc_summary(rxn, expanded=False) is None
+        {**rxn, "has_bpc_record": False}) is None

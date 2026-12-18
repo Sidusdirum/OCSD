@@ -95,16 +95,15 @@ def _build_nested_reaction(
         depth: int,
         depth_limit: int,
         visited: Set[int],
-        strategy_map: Optional[Dict[int, bool]],
 ) -> Optional[Dict[str, Any]]:
     """
     Deep expansion (17.12.2026): вложенный reaction-узел под реакцией.
 
     Материал raw_id — продукт реакции, И производство разрешено (есть
-    запись reaction ИЛИ явная стратегия True) — строим reaction-узел с
-    своим сырьём (рекурсия до глубины). Иначе None — вызывающий строит
-    закупочный лист. Правило «производство требует записи» то же, что у
-    компонентов (16.12.2026).
+    запись reaction) — строим reaction-узел со своим сырьём (рекурсия до
+    глубины). Иначе None — вызывающий строит закупочный лист. Правило
+    «производство требует записи» то же, что у компонентов (16.12.2026;
+    увод стратегии 18.12.2026: явная стратегия удалена).
 
     raw_base/raw_per_job/raw_qty — расход raw_id в рецепте родителя
     (значения, которые было бы у листа). Имя узла выставляет вызывающий.
@@ -115,10 +114,7 @@ def _build_nested_reaction(
     r = rxn[0]
     r_bp = r['blueprint_typeid']
 
-    if strategy_map is not None and raw_id in strategy_map:
-        produce = strategy_map[raw_id]
-    else:
-        produce = get_blueprint_entry(r_bp, "reaction") is not None
+    produce = get_blueprint_entry(r_bp, "reaction") is not None
     if not produce:
         return None
 
@@ -161,7 +157,7 @@ def _build_nested_reaction(
                 raw2_qty = raw2_per_job * jobs_nested
                 nested = _build_nested_reaction(
                     raw2_id, raw2_base, raw2_per_job, raw2_qty,
-                    depth + 1, depth_limit, visited, strategy_map,
+                    depth + 1, depth_limit, visited,
                 )
                 if nested is not None:
                     nested["name"] = raw2_names.get(
@@ -203,7 +199,6 @@ def _build_nested_reaction(
 def _build_nodes(
         bp_typeid: int,
         ctx: Dict[str, Any],
-        strategy_map: Optional[Dict[int, bool]],
         depth: int,
         depth_limit: int,
         visited: Set[int],
@@ -262,8 +257,8 @@ def _build_nodes(
         # Дефолт (16.12.2026): производство требует записи —
         # компонент: запись BPC; реакция: запись reaction (UI-гард
         # запрещает разворачивать ветви без записи). Чисто закупочные
-        # материалы «производятся» дефолтом (лист). Явная стратегия
-        # переопределяет дефолт.
+        # материалы «производятся» дефолтом (лист). Увод стратегии
+        # (18.12.2026): явная стратегия удалена — только запись-гард.
         if child_bp is not None:
             produce_self = get_blueprint_entry(child_bp, "bpc") is not None
         elif reactions:
@@ -271,9 +266,6 @@ def _build_nodes(
                 reactions[0]["blueprint_typeid"], "reaction") is not None
         else:
             produce_self = True
-
-        if strategy_map is not None and mat_id in strategy_map:
-            produce_self = strategy_map[mat_id]
 
         node: Dict[str, Any] = {
             "typeid": mat_id,
@@ -340,7 +332,6 @@ def _build_nodes(
                             "has_me": params['has_me'],
                             "jobs": jobs_node,
                         },
-                        strategy_map,
                         depth + 1,
                         depth_limit,
                         visited,
@@ -387,7 +378,7 @@ def _build_nodes(
 
                 # Сырьё реакции — закупочные листья ИЛИ вложенные
                 # reaction-узлы (deep expansion, 17.12.2026: сырьё с
-                # рецептом и записью/стратегией → узел со своим сырьём).
+                # рецептом и записью → узел со своим сырьём).
                 if depth < depth_limit and r_bp not in visited:
                     visited.add(r_bp)
                     try:
@@ -403,7 +394,7 @@ def _build_nodes(
 
                             nested = _build_nested_reaction(
                                 raw_id, raw_base, raw_per_job, raw_qty,
-                                depth, depth_limit, visited, strategy_map,
+                                depth, depth_limit, visited,
                             )
                             if nested is not None:
                                 raw_nodes.append(nested)
@@ -462,7 +453,6 @@ def build_scenario_tree(
         me: int,
         bpc_max_runs: int,
         runs_per_job: Optional[int] = None,
-        strategy_map: Optional[Dict[int, bool]] = None,
         depth_limit: int = 6,
         region_id: int = DEFAULT_REGION_ID,
         jobs_root_override: Optional[int] = None,
@@ -528,7 +518,7 @@ def build_scenario_tree(
         root_pq, root_has_me, jobs_root,
     )
 
-    tree = _build_nodes(bp_typeid, ctx, strategy_map, 0, depth_limit, set())
+    tree = _build_nodes(bp_typeid, ctx, 0, depth_limit, set())
 
     # Prices in one bulk query for all tree typeids
     typeids = _collect_typeids(tree)

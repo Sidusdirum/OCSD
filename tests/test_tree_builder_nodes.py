@@ -266,19 +266,6 @@ def test_reaction_partial_output_scaling(db):
     assert raw["typeid"] == 111
     assert raw["qty"] == 1
 
-def test_reaction_disabled_by_strategy(db):
-    """Strategy 'buy 333' -> no reaction node, plain purchased leaf."""
-    _seed_reaction(db)
-    dbm.upsert_blueprint(900, "reaction")  # запись есть — стратегия
-    # переопределяет дефолт «производим»
-    tree = build_scenario_tree(bp_typeid=950, total_product_qty=10,
-                               me=0, bpc_max_runs=10,
-                               strategy_map={333: False})
-    node = tree[0]
-    assert node["produce"] is False
-    assert node["children"] == []
-    assert node["qty"] == 50
-
 
 def test_reaction_no_record_purchased_by_default(db):
     """Реакция без записи — закуплена по дефолту (тот же режим, что у
@@ -376,20 +363,6 @@ def test_nested_reaction_no_record_stays_leaf(db):
     assert raw111["produce"] is False        # лист, не узел реакции
     assert raw111["children"] == []
 
-
-def test_nested_reaction_strategy_override(db):
-    """Явная стратегия переопределяет дефолт вложенного узла: нет записи
-    + стратегия True → вложенный reaction-узел строится."""
-    _seed_reaction_chain(db)
-    dbm.upsert_blueprint(900, "reaction")   # записи на 901 НЕТ
-
-    tree = build_scenario_tree(bp_typeid=950, total_product_qty=10,
-                               me=0, bpc_max_runs=10,
-                               strategy_map={111: True})
-    raw111 = tree[0]["children"][0]
-    assert raw111["activity"] == "reaction"
-    assert raw111["produce"] is True
-    assert raw111["has_bpc_record"] is False   # записи нет — сводки не будет
 
 # ==========================================
 # 4. Validation & depth limit

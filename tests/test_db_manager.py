@@ -19,10 +19,11 @@ def test_schema_has_new_tables_and_no_legacy(db):
     conn.close()
 
     for t in ("blueprint", "invention_skills", "app_settings",
-              "production_plan", "plan_strategy", "plan_invention"):
+              "production_plan", "plan_invention"):
         assert t in tables, f"нет таблицы {t}"
     for legacy in ("user_bpc", "bpc_sources", "production_scenarios",
-                   "scenario_components", "scenario_invention"):
+                   "scenario_components", "scenario_invention",
+                   "plan_strategy"):  # увод 18.12.2026: стратегия выведена
         assert legacy not in tables, f"старая таблица {legacy} не удалена"
 
     # Data-reform: SDE и Market — отдельные файлы БД
@@ -122,10 +123,6 @@ def test_plan_lifecycle_and_cascade(db):
     )
     assert plan_id == 1
 
-    dbm.set_plan_strategy(plan_id, 111, True)
-    dbm.set_plan_strategy(plan_id, 222, False)
-    assert dbm.get_plan_strategy(plan_id) == {111: True, 222: False}
-
     dbm.save_plan_invention(plan_id, {
         "t1_bp_typeid": 10,
         "datacore_a_typeid": 1001, "datacore_a_qty": 100,
@@ -148,11 +145,10 @@ def test_plan_lifecycle_and_cascade(db):
     dbm.set_plan_active(plan_id, False)
     assert {p["id"] for p in dbm.get_pool_plans()} == {plan_id2}
 
-    # каскад: удаление плана чистит стратегию и инвент
+    # каскад: удаление плана чистит инвент
     assert dbm.delete_production_plan(plan_id2) is True
     assert dbm.get_plan_invention(plan_id) is not None  # первый план жив
     assert dbm.delete_production_plan(plan_id) is True
-    assert dbm.get_plan_strategy(plan_id) == {}
     assert dbm.get_plan_invention(plan_id) is None
 
 def test_plan_validation(db):

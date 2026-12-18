@@ -1,35 +1,40 @@
 """
-global_netting.py — Global-netting engine (фаза 7, шаг 1).
+global_netting.py — Global-netting engine (фаза 8, deep-chain MRP).
 
-Глобальный неттинг активного пула производства: потребность по каждому
-компоненту пулится между планами, решение закуп/производство — Вариант 1
-(уважаем стратегию): компонент производится, если есть запись И ≥1 план его
-производит; пулится потребность производящих планов, план, купивший
-компонент, остаётся закупом. Каскад сырья — от ёмкости производства
-(capacity), не от потребности. Излишек = capacity − потребность (склад,
-шаг 2 — stateless-отчёт остатков).
+Глобальный неттинг активного пула производства — чистый MRP: produced(X) =
+есть план на X (выпуск > 0), запись не гард (его гарантирует редактор).
+Выпуск планов — scheduled receipts: покрывают потребность компонентов,
+непокрытый хвост закупается (вариант а), излишек выпуска — на продажу
+(plan_surpluses, склад: sell − налоги).
 
-Источник данных — per-plan деревья (build_scenario_tree): они уже несут
-стратегию, гард записей, deep-реакции, ME и ёмкость. Деревья строятся на
-каждый активный план, потребность накапливается по планам (by_plan), затем
-неттинг идёт сверху вниз по уровням (BFS): производимые компоненты получают
-общую (пульную) ёмкость, сырьё каскадируется от ёмкости родителя.
+Deep-chain (18.12.2026): неттинг-цикл покрывает ВСЕ предметы с выпусками
+(receipts), а не только by_plan (прямые материалы уровня 1). План-продукт,
+которого нет прямым компонентом ни одного плана (глубокая цепь: например,
+продукт реакции под закупленным компонентом), имеет потребность 0 — весь
+его выпуск конечный продукт на продажу (правило: производимый без
+потребителей = конечный продукт; выпадает из расчёта, не хардкод).
+
+Сырьё производимого предмета — из его СОБСТВЕННОГО плана (by_plan его
+дерева, уровень 1), без каскада из дерева родителя (иначе двойной счёт).
+Рекурсия каскада — только в производимые предметы (Вариант А): закупленная
+позиция конечна, её сырьё не нужно. Глубокие уровни покрыты механизмом
+собственных планов: каждый производимый компонент — корень собственного
+плана, его сырьё накапливается как by_plan своего плана.
 
 Пер-план отчёты (aggregate) не трогаются — это отдельный глобальный вид.
 """
 import logging
-import math
 from dataclasses import dataclass, field
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Tuple
 
 from src.db.db_manager import (
     get_pool_plans,
-    get_plan_strategy,
     get_plan_invention,
     get_run_price,
     get_item_name,
     get_app_settings,
     resolve_structure_me_bonus,
+    ACTIVITY_REACTION,
 )
 from src.db.market import DEFAULT_REGION_ID, get_prices_bulk
 from src.core.tree_builder import build_scenario_tree
@@ -45,9 +50,9 @@ class ProduceItem:
     name: str
     level: int
     activity: str
-    demand: int              # пульная потребность (прямая + каскад)
-    capacity: int            # C = jobs * cap_per_job
-    surplus: int             # capacity - demand (склад, шаг 2)
+    demand: int              # пульная потребность (by_plan)
+    capacity: int            # выпуск планов (scheduled receipts)
+    surplus: int             # выпуск − покрытая потребность (на продажу)
     jobs: int
     runs: int                # фактически выполненные раны
     run_cost_isks: float     # цена производства (run_price * runs)
@@ -83,7 +88,6 @@ class PlanSurplus:
 class GlobalNettingReport:
     produce_list: List[ProduceItem] = field(default_factory=list)
     buy_list: List[BuyItem] = field(default_factory=list)
-    surpluses: Dict[int, int] = field(default_factory=dict)  # tid -> излишек
     levels: Dict[int, int] = field(default_factory=dict)
     plan_ids: List[int] = field(default_factory=list)
     total_surplus_value_isks: float = 0.0  # склад: sold-стоимость излишков
@@ -91,6 +95,10 @@ class GlobalNettingReport:
     # компонентов, на продажу (tid -> qty). Стоимость — в total_surplus.
     plan_surpluses: Dict[int, int] = field(default_factory=dict)
     plan_surplus_list: List[PlanSurplus] = field(default_factory=list)
+    # Волна 2 (неттинг, фаза 9): потребность компонентов по планам
+    # (tid -> {plan_id: qty}) — «используется в планах», shared ● и
+    # фильтр по плану нового неттинга.
+    by_plan: Dict[int, Dict[int, int]] = field(default_factory=dict)
 
 
 def compute_global_netting(
@@ -100,22 +108,23 @@ def compute_global_netting(
     Глобальный неттинг всего активного пула (is_active=1).
 
     Возвращает GlobalNettingReport: список производства (с ёмкостью и
-    излишками), список закупок (с ценами), излишки по компонентам, уровни.
+    излишками), список закупок (с ценами), план-излишки (на продажу),
+    уровни, по-предметную потребность по планам (by_plan).
 
-    MRP (Фаза A, 17.12.2026): выпуск планов — scheduled receipts. План-выпуск
-    по предмету X покрывает потребность других планов в X (компонент);
-    непокрытый хвост производится/закупается дополнительно; излишек плана
-    (выпуск − покрытая потребность) — на продажу (plan_surpluses, склад).
-    Сырьё план-продукта идёт каскадом из его собственного дерева.
+    MRP (Фаза A, 17.12.2026; deep-chain, 18.12.2026): выпуск планов —
+    scheduled receipts. Выпуск по предмету X покрывает потребность других
+    планов в X; непокрытый хвост — закуп (вариант а); излишек выпуска — на
+    продажу (plan_surpluses, склад). Неттинг покрывает все предметы с
+    выпусками, а не только by_plan: план-продукт без потребителей внутри
+    пула (глубокая цепь) — весь выпуск на продажу. Сырьё производимого
+    предмета — из его собственного плана; каскад только в производимые
+    (Вариант А: закупленная позиция не раскручивается).
     """
     plans = get_pool_plans()
 
     # --- накопители по планам ---
     by_plan: Dict[int, Dict[int, int]] = {}     # tid -> {plan_id: qty}
-    produce_dec: Dict[Tuple[int, int], bool] = {}  # (plan_id, tid) -> produce
     levels: Dict[int, int] = {}                 # tid -> мин. уровень (BFS)
-    cap_per_job: Dict[int, int] = {}            # tid -> ёмкость за джоб
-    max_runs_map: Dict[int, int] = {}           # tid -> max_runs (mfg)
     is_reaction: Dict[int, bool] = {}
     bom_children: Dict[int, List[Tuple[int, float]]] = {}  # produced: (child, ratio)
     plan_ids: List[int] = []
@@ -132,14 +141,12 @@ def compute_global_netting(
                         plan['id'])
             continue
 
-        strategy = get_plan_strategy(plan['id']) or None
         bonus = resolve_structure_me_bonus(plan.get('structure_me_bonus_key'))
         tree = build_scenario_tree(
             bp_typeid=plan['blueprint_bp_typeid'],
             total_product_qty=max(1, int(vol.total_items)),
             me=vol.me,
             bpc_max_runs=vol.runs_per_copy,
-            strategy_map=strategy,
             region_id=region_id,
             jobs_root_override=vol.jobs_root,
             structure_me_bonus=bonus,
@@ -149,6 +156,10 @@ def compute_global_netting(
         # Scheduled receipts (MRP, Фаза A): выпуск плана — «производим X».
         receipts[plan['product_typeid']] = \
             receipts.get(plan['product_typeid'], 0) + vol.total_items
+        # Реакция-план: продукт реакции — источник activity для неттинга
+        # (deep-chain: план-продукт может не быть узлом ни одного дерева).
+        if plan.get('activity') == ACTIVITY_REACTION:
+            is_reaction[plan['product_typeid']] = True
 
         def walk(nodes: List[Dict[str, Any]], depth: int) -> None:
             for n in nodes:
@@ -157,29 +168,22 @@ def compute_global_netting(
                     continue
                 levels[t] = min(levels.get(t, 10 ** 9), depth)
                 # Прямые материалы корня (уровень 1) — per-plan потребность
-                # для сплита закуп/производство (Вариант 1). Глубже сырьё не
-                # берём из дерева (иначе двойной счёт с каскадом): его
-                # потребность приходит каскадом от ёмкости родителя.
+                # (by_plan). Глубже сырьё не берём из дерева (иначе двойной
+                # счёт с сырьём собственного плана производимого компонента:
+                # его потребность приходит как by_plan его собственного
+                # плана; закупленные позиции не раскручиваются — Вариант А).
                 if depth == 1:
                     qty = n.get("qty") or 0
                     by_plan.setdefault(t, {})
                     by_plan[t][pid] = by_plan[t].get(pid, 0) + qty
-                    produce_dec[(pid, t)] = bool(n.get("produce"))
 
-                # Производственные параметры (ёмкость за джоб, max_runs,
-                # реакция) — только с ПРОИЗВОДИМЫХ узлов: лист (закуп в этом
-                # плане) имеет дефолтные pq=1/max_runs=1 и не должен
-                # перезаписывать реальные параметры компонента, производимого
-                # в другом плане (иначе ёмкость схлопывается в 1).
+                # Реактивность и BOM-дети — только с ПРОИЗВОДИМЫХ узлов: лист
+                # (закуп в этом плане) имеет дефолтные pq=1/max_runs=1 и не
+                # должен перезаписывать реальные параметры компонента,
+                # производимого в другом плане.
                 if n.get("produce"):
                     pq = n.get("product_quantity") or 1
-                    mr = n.get("max_runs") or 1
-                    is_rxn = (n.get("activity") == "reaction")
-                    is_reaction[t] = is_rxn
-                    # ёмкость за джоб: manufacturing = max_runs*pq;
-                    # реакция (max_runs=1) = r_pq
-                    cap_per_job[t] = mr * pq
-                    max_runs_map[t] = mr
+                    is_reaction[t] = (n.get("activity") == "reaction")
 
                     # BOM-дети с удельным расходом
                     ch_list: List[Tuple[int, float]] = []
@@ -211,22 +215,26 @@ def compute_global_netting(
             if dec:
                 invention_inputs[dec] = invention_inputs.get(dec, 0) + attempts
 
-    # --- Фаза B (чистый MRP): производство = план ---
+    # --- MRP (Фаза B): производство = план; deep-chain (18.12.2026) ---
     # produced(X) = есть план на X (выпуск > 0). Запись НЕ гард в движке —
     # его гарантирует редактор (план без BPC не считается/не сохраняется).
     # Потребность компонентов — из деревьев планов (by_plan, уровень 1);
     # сырьё производимого предмета приходит из его СОБСТВЕННОГО плана
     # (by_plan), а НЕ каскадом из дерева родителя (иначе двойной счёт).
+    # Неттинг-цикл покрывает by_plan ∪ receipts: план-продукт, которого нет
+    # прямым компонентом ни одного плана (глубокая цепь, напр. продукт
+    # реакции под закупленным компонентом), имеет потребность 0 — весь его
+    # выпуск конечный продукт на продажу (производимый без потребителей =
+    # конечный продукт; правило выпадает из расчёта, не хардкод).
     # Непокрытая потребность (потребность > выпуск) — закуп (вариант а);
     # излишек выпуска (выпуск > потребность) — на продажу (plan_surpluses).
+    # Каскад — только в производимые (Вариант А): закупленная позиция не
+    # раскручивается, её сырьё не нужно.
     produce_items: Dict[int, ProduceItem] = {}
     buy_qty: Dict[int, int] = {}
-    surpluses: Dict[int, int] = {}
 
-    for t, pmap in by_plan.items():
-        demand_t = sum(pmap.values())
-        if demand_t <= 0:
-            continue
+    for t in sorted(set(by_plan.keys()) | set(receipts.keys())):
+        demand_t = sum(by_plan.get(t, {}).values())
         receipt_t = receipts.get(t, 0)
         if receipt_t > 0:
             # Производимый предмет (есть план): выпуск покрывает потребность.
@@ -248,7 +256,7 @@ def compute_global_netting(
                 run_cost_isks=0.0, material_cost_isks=0.0,
                 total_isks=0.0,
             )
-        else:
+        elif demand_t > 0:
             # Нет плана — закуп всей потребности.
             buy_qty[t] = buy_qty.get(t, 0) + demand_t
 
@@ -332,17 +340,17 @@ def compute_global_netting(
     report = GlobalNettingReport(
         produce_list=produce_list,
         buy_list=buy_list,
-        surpluses=surpluses,
         levels=levels,
         plan_ids=plan_ids,
         total_surplus_value_isks=total_surplus_value,
         plan_surpluses=plan_surpluses,
         plan_surplus_list=plan_surplus_list,
+        by_plan=by_plan,
     )
     log.info(
-        "global netting: plans=%s produce=%s buy=%s surpluses=%s "
+        "global netting: plans=%s produce=%s buy=%s plan_surpluses=%s "
         "surplus_value=%.2f",
-        len(plan_ids), len(produce_list), len(buy_list), len(surpluses),
-        total_surplus_value,
+        len(plan_ids), len(produce_list), len(buy_list),
+        len(plan_surpluses), total_surplus_value,
     )
     return report

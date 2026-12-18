@@ -1147,42 +1147,14 @@ def get_pool_plans() -> List[Dict[str, Any]]:
 
 
 def delete_production_plan(plan_id: int) -> bool:
-    """Удаляет план; plan_strategy и plan_invention удаляются каскадно."""
+    """Удаляет план; plan_invention удаляется каскадно."""
     with get_connection() as conn:
         cur = conn.execute("DELETE FROM production_plan WHERE id = ?", (plan_id,))
         return cur.rowcount > 0
 
 
 # ==========================================
-# 9. Стратегия плана (plan_strategy)
-# ==========================================
-
-def set_plan_strategy(plan_id: int, typeid: int, produce_self: bool) -> None:
-    with get_connection() as conn:
-        conn.execute("""
-            INSERT INTO plan_strategy (plan_id, typeid, produce_self)
-            VALUES (?, ?, ?)
-            ON CONFLICT(plan_id, typeid) DO UPDATE SET produce_self = excluded.produce_self
-        """, (plan_id, typeid, 1 if produce_self else 0))
-
-
-def get_plan_strategy(plan_id: int) -> Dict[int, bool]:
-    """{typeid: produce_self} для плана."""
-    with get_connection() as conn:
-        rows = conn.execute(
-            "SELECT typeid, produce_self FROM plan_strategy WHERE plan_id = ?",
-            (plan_id,),
-        ).fetchall()
-    return {r['typeid']: bool(r['produce_self']) for r in rows}
-
-
-def clear_plan_strategy(plan_id: int) -> None:
-    with get_connection() as conn:
-        conn.execute("DELETE FROM plan_strategy WHERE plan_id = ?", (plan_id,))
-
-
-# ==========================================
-# 10. Параметры инвеента (plan_invention)
+# 9. Параметры инвеента (plan_invention)
 # ==========================================
 
 def save_plan_invention(plan_id: int, params: Dict[str, Any]) -> None:
@@ -1246,7 +1218,7 @@ def get_plan_invention(plan_id: int) -> Optional[Dict[str, Any]]:
 
 
 # ==========================================
-# 11. Пользовательские BPC: форматирование метки.
+# 10. Пользовательские BPC: форматирование метки.
 #     Legacy-чтение (create_user_bpc / list_user_bpcs_* /
 #     get_user_bpc_by_label / find_identical_bpc / _bpc_entry_to_legacy)
 #     удалено 16.12.2026 (правка №2: в редакторе убрано комбо BPC,
@@ -1287,7 +1259,7 @@ def blueprint_label(row: Dict[str, Any], product_typeid: Optional[int] = None) -
 
 
 # ==========================================
-# 12. Страховка для оставшихся старых импортов
+# 11. Страховка для оставшихся старых импортов
 # ==========================================
 
 def _deprecated_write(func_name: str):

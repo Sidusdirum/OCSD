@@ -27,14 +27,14 @@ print("Main-таблицы:", tables)
 
 # Должны быть НОВЫЕ пользовательские
 expected_new = {"blueprint", "invention_skills", "app_settings",
-                "production_plan", "plan_strategy", "plan_invention"}
+                "production_plan", "plan_invention"}
 missing_new = expected_new - set(tables)
 print("Новые таблицы на месте:", not missing_new,
       f"(не хватает: {missing_new})" if missing_new else "")
 
 # НЕ должно быть СТАРЫХ
 legacy = {"user_bpc", "bpc_sources", "production_scenarios",
-          "scenario_components", "scenario_invention"}
+          "scenario_components", "scenario_invention", "plan_strategy"}
 leftover = legacy & set(tables)
 print("Старых таблиц не осталось:", not leftover,
       f"(остались: {leftover})" if leftover else "")

@@ -29,13 +29,13 @@ def init_main_schema() -> None:
     print("🗑️ Main: очистка и пересоздание пользовательских таблиц...")
     tables_to_drop = [
         "plan_invention",
-        "plan_strategy",
         "production_plan",
         "invention_skills",
         "run_costs",
         "blueprint",
         "app_settings",
         # Старые таблицы удалённой схемы (на случай surviving БД)
+        "plan_strategy",  # увод 18.12.2026: стратегия выведена
         "scenario_components",
         "scenario_invention",
         "production_scenarios",
@@ -140,20 +140,6 @@ def init_main_schema() -> None:
     """)
 
     # ==========================================
-    # Стратегия (по typeid, без activity)
-    # ==========================================
-
-    cur.execute("""
-        CREATE TABLE plan_strategy (
-            plan_id INTEGER NOT NULL,
-            typeid INTEGER NOT NULL,
-            produce_self INTEGER NOT NULL DEFAULT 1,
-            PRIMARY KEY (plan_id, typeid),
-            FOREIGN KEY(plan_id) REFERENCES production_plan(id) ON DELETE CASCADE
-        )
-    """)
-
-    # ==========================================
     # Параметры инвеента (одна на план, только для T2) — СТРУКТУРНЫЕ.
     # Цены ранов здесь НЕ живут (решение №2, 16.12.2026): инвент-цена —
     # run_costs(T1-продукт, activity='invention'), T2-manufacturing цена —
@@ -180,7 +166,6 @@ def init_main_schema() -> None:
     # ==========================================
 
     cur.execute("CREATE INDEX IF NOT EXISTS idx_blueprint_kind ON blueprint(kind)")
-    cur.execute("CREATE INDEX IF NOT EXISTS idx_plan_strategy_typeid ON plan_strategy(typeid)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_plan_invention_t2bp ON plan_invention(t2_bp_typeid)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_production_plan_active ON production_plan(is_active)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_production_plan_product ON production_plan(product_typeid)")

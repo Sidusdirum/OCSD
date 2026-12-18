@@ -62,11 +62,11 @@
    `production_plan`), применяется после ME BPC только к материалам корня.
    Per-node ME — отдельная будущая история.
 7. **Реакции: deep expansion** (17.12.2026) — сырьё реакции с reaction-
-   рецептом и производством (запись reaction или явная стратегия True) —
-   вложенный reaction-узел (рекурсия до depth_limit); сырьё без рецепта /
-   без записи — закупочный лист. Пулинг на уровне пула (`aggregate`), с
-   неттингом цепочек: сырьё, у которого есть свой батч, не закупается.
-   Реакция-корень — см. §3 (Known Issues).
+   рецептом и производством (запись reaction) — вложенный reaction-узел
+   (рекурсия до depth_limit); сырьё без рецепта / без записи — закупочный
+   лист. Пулинг на уровне пула (`aggregate`), с неттингом цепочек: сырьё,
+   у которого есть свой батч, не закупается. Реакция-корень — см. §3
+   (Known Issues). Явная стратегия выведена 18.12.2026 (решение 14).
 8. **BPO/BPC — метаданные/концепт**; расчёты по kind НЕ ветвятся. Учёт
    остатков (расход) BPC — вне scope ядра.
 9. **Копирование — вне scope** (цена мала, не влияет на маржу).
@@ -82,6 +82,24 @@
     не создаётся — T2 BPC виртуален, производится инвентом внутри плана.
     `find_producible_items` исключает их (`NOT EXISTS`); `BpcDialog` —
     защитный блок при резолве.
+14. **Увод per-plan стратегии (`plan_strategy`)** (18.12.2026): производство
+    = план (`produced(X)` = есть план на X, выпуск > 0); сворачивание/
+    разворачивание дерева в редакторе — чисто визуальное (не сохраняется,
+    на расчёт не влияет; дефолт — всё раскрыто). Удалены: таблица
+    `plan_strategy` (+ индекс), функции db_manager `set/get/clear_plan_strategy`,
+    параметр `strategy_map` в `tree_builder`/`aggregate`/`global_netting`,
+    обвязка UI редактора. Старый GUI (src/gui) удалён 18.12.2026 (вместе
+    с old_main.py; общие модули debug_console/window_chrome/tree_model
+    перенесены в gui_flat).
+    Per-plan отчёты планов с сохранёнными стратегиями пересчитаны по
+    записи-гарду (семантика Фазы B).
+15. **Числовые колонки — всегда вправо** (18.12.2026): колонки
+    цен/количеств в GUI — правое выравнивание (данные `AlignRight`,
+    заголовки `defaultAlignment = Right`; per-section align в
+    QHeaderView не поддерживается — заголовок текстовой колонки тоже
+    правый). Правило постепенно применяется ко всему интерфейсу
+    (`archive/9_New_gui.md` §«Косметика»). Цены отображаются до сотых
+    (даже если 00).
 
 ---
 
@@ -171,7 +189,8 @@ connect_test_db` (Main + ATTACH SDE/Market, unqualified-запросы рабо�
 `test_setup_staticdata`, `test_profit`, `test_aggregate` (+`_reactions`),
 `test_blueprints`, `test_blueprint_browser`, `test_bpc_dialog`,
 `test_job_costs`, `test_structure_bonus`, `test_run_model_ceil`,
-`test_esi_client`, `test_debug_console`.
+`test_esi_client`, `test_debug_console`, `test_global_netting`,
+`test_gui_flat_overview`, `test_gui_flat_editor`, `test_gui_flat_netting`.
 
 ---
 
@@ -182,5 +201,9 @@ connect_test_db` (Main + ATTACH SDE/Market, unqualified-запросы рабо�
 - **Per-node ME** (сейчас — только ME корня + ME BPC по узлам).
 - **Автоматический маппинг категорий** для ME-бонусов структур.
 - **Слои производства (рефайн / топливо)** — `phases/7_Global_tree.md`.
-- **Переезд в новый GUI** (`src/gui-flat/sample.py`) — после deep-chain MRP.
+- **Переезд в новый GUI** — фаза 9 ЗАВЕРШЕНА (18.12.2026,
+  `archive/9_New_gui.md`); следующий шаг — фаза 7 (слои) + отложенные
+  пункты (NOW.md).
+- **ISK производимых в неттинге** — отложено 18.12.2026 (блокирует колонки
+  стоимости неттинга и sold-излишки в глобальную маржу).
 - **API-автофетч цен ранов** (ESI) — отложен.

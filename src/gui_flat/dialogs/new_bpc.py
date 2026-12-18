@@ -1,6 +1,6 @@
-"""BPC dialog (create/edit) — native API (Global-tree-plus, step 3).
+"""BpcDialog (create/edit) — порт из src/gui/dialogs/new_bpc.py.
 
-Режимы:
+Логика как есть (единый источник истины — docstring старого файла):
 - create + поиск: поиск предмета по части названия (find_producible_items);
   при выборе резолвится производящий BP (первый по blueprint_typeid —
   концепция «1 БПЦ на предмет»). Блок-сообщение при мультипличности BP
@@ -14,13 +14,9 @@
 - edit: значения предзаполняются из записи (blueprint + run_costs).
   Delete с проверкой ссылок (find_blueprint_references).
 
-Поля: имя предмета (поиск / read-only), runs (max_runs), run_price, me, te,
-BPC cost (цена acquisition копии; у реакций me/te и BPC cost скрыты —
-has_me=0). source-вывод: bpc_cost > 0 → 'market', иначе 'copy'.
-quantity НЕ выставляется (дефолт 1; passing-ом существующего значения —
-upsert затирает необязательные поля дефолтами, known issue #6).
-Колонка переименована base_cost → bpc_cost (15.12.2026): это цена
-acquisition копии BPC («BPC cost»), а не «base cost».
+Стилевое изменение порта: два touchpoint цвета (read-only поле предмета,
+блок предупреждений) переведены на qss-классы ReadOnlyField / WarningText
+(main.qss) — в коде диалога нет литералов цветов.
 
 Сохранение: upsert_blueprint + set_run_price — только если run_price > 0
 или строка уже существует (сохраняет семантику «не задано»; браузер
@@ -50,9 +46,8 @@ from src.db.db_manager import (
     set_run_price,
     upsert_blueprint,
 )
-from src.gui.theme import PALETTE
 
-log = logging.getLogger("ocsd.gui.new_bpc")
+log = logging.getLogger("ocsd.gui_flat.new_bpc")
 
 
 class BpcDialog(QDialog):
@@ -130,14 +125,16 @@ class BpcDialog(QDialog):
         else:
             self.input_item.setReadOnly(True)
             self.input_item.setText(self.product_name or "")
-            self.input_item.setStyleSheet(
-                f"color: {PALETTE['TextSecondary']};")
+            # цвет read-only — qss-класс (стилевая дисциплина)
+            self.input_item.setProperty("class", "ReadOnlyField")
         form.addWidget(self.input_item, 0, 1, 1, 3)
 
         # Блок-предупреждение (мультипличность BP / существующая запись)
         self.lbl_warning = QLabel("")
         self.lbl_warning.setWordWrap(True)
         self.lbl_warning.setVisible(False)
+        # цвет предупреждения — qss-класс (стилевая дисциплина)
+        self.lbl_warning.setProperty("class", "WarningText")
         form.addWidget(self.lbl_warning, 1, 0, 1, 4)
 
         # Runs / Run price
@@ -357,8 +354,6 @@ class BpcDialog(QDialog):
         if self._warnings:
             self.lbl_warning.setText("\n".join(self._warnings))
             self.lbl_warning.setVisible(True)
-            self.lbl_warning.setStyleSheet(
-                f"color: {PALETTE['AccentColorOrange']}; font-weight: bold;")
         else:
             self.lbl_warning.setVisible(False)
         self.btn_save.setEnabled(not block)
@@ -447,7 +442,7 @@ class BpcDialog(QDialog):
             else:
                 delete_user_blueprint(self.bp_typeid, self.kind)
             log.info("[bpc-dialog] deleted: bp=%s kind=%s",
-                     self.bp_typeid, self.kind)
+                      self.bp_typeid, self.kind)
             self.accept()
         except Exception as exc:
             log.exception("[bpc-dialog] delete error: %r", exc)

@@ -1,14 +1,35 @@
+"""Scenario editor (волна 1) — порт src/gui/pages/scenario_editor.py.
+
+Логика как есть (полный функционал и философия: realtime-пересчёт с
+debounce, дерево с ценами (tree_model — gui_flat.models, перенесён при
+снятии старого GUI), экономическая сводка, строка BPC (1 BPC на предмет),
+T2/инвент, реакции). Стратегия сворачивания выведена (увод
+18.12.2026): сворачивание/разворачивание дерева — чисто визуальное,
+не сохраняется и не влияет на расчёт; производство управляется
+созданием планов (produced = есть план).
+
+Адаптации порта (стилевая дисциплина + новый дизайн):
+- PALETTE/BpcDialog — из gui_flat (style.theme, dialogs.new_bpc);
+- _debug (print) → logging (панель отладки); ERROR-ветки → log.exception;
+- два hex-литерала #d94848 в экономике → ссылки на PALETTE; размеры
+  шрифтов HTML → константы theme (HTML_NOTE_SIZE / HTML_PROFIT_SIZE);
+- заголовок страницы «Scenarios» (уровень «OCSD Flow» — шапки в новом
+  GUI нет);
+- чек-лист фич — docs/archive/9_New_gui.md §«Чек-лист фич редактора».
+"""
+import logging
+
+from PySide6.QtCore import Qt, QStringListModel, QTimer, QModelIndex, Signal
+from PySide6.QtGui import QCursor, QDoubleValidator, QIntValidator
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QLabel, QLineEdit, QComboBox, QPushButton, QFrame,
     QCompleter, QSizePolicy, QMessageBox, QTreeView, QScrollArea,
-    QCheckBox
+    QCheckBox, QHeaderView
 )
-from PySide6.QtCore import Qt, QStringListModel, QTimer, QModelIndex, Signal
-from PySide6.QtGui import QCursor, QDoubleValidator, QIntValidator
 
-from src.gui.dialogs.new_bpc import BpcDialog
-from src.gui.models.tree_model import ProductionTreeModel, FlowingTextDelegate
+from src.gui_flat.dialogs.new_bpc import BpcDialog
+from src.gui_flat.models.tree_model import ProductionTreeModel, FlowingTextDelegate
 from src.db.db_manager import (
     find_manufacturable_products,
     find_plan_products,
@@ -30,8 +51,6 @@ from src.db.db_manager import (
     save_plan_invention,
     get_plan_invention,
     get_production_plan,
-    get_plan_strategy,
-    set_plan_strategy,
 )
 from src.db.market import get_prices_bulk
 from src.core.blueprints import (
@@ -42,19 +61,37 @@ from src.core.blueprints import (
 from src.core.tree_builder import build_scenario_tree
 from src.core.profit import calculate_profit
 from src.core.invention import calculate_invention_cost, derive_plan_volume
-from src.gui.theme import PALETTE
+from src.gui_flat.style.theme import (
+    PALETTE, HTML_NOTE_SIZE, HTML_PROFIT_SIZE,
+)
+
+log = logging.getLogger("ocsd.gui_flat.editor")
 
 MARGIN = 24
+# Косметика (18.12.2026, запросы пользователя):
+# - Scenario name +30% (280 → 364); Produce и Structure ME bonus —
+#   той же длины;
+# - колонка меток HEADER_LABEL_WIDTH: метка шапки = колонка 0 сетки,
+#   spacing одинаковый (FORM_SPACING) → поля сетки выравниваются с
+#   полем Scenario name;
+# - подсказки — word wrap + ограничение ширины (не распирают окно).
+SCENARIO_NAME_WIDTH = 364
+FORM_FIELD_WIDTH = 140
+DECRYPTOR_FIELD_WIDTH = 210  # +50% к FORM_FIELD_WIDTH (запрос 18.12.2026)
+HEADER_LABEL_WIDTH = 160
+FORM_SPACING = 8
 
 
 def _debug(msg: str):
-    """Debug line for the Run console (and later - the debug panel)."""
-    print(f"[editor] {msg}", flush=True)
+    """Debug line for the debug panel (logging)."""
+    log.debug("[editor] %s", msg)
 
 
 class ScenarioEditorPage(QWidget):
 
     scenario_deleted = Signal()
+    # Стрелка «←» перед заголовком → вкладка Netting.
+    navigate_to_netting = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -73,9 +110,6 @@ class ScenarioEditorPage(QWidget):
         # (the invention source); the production BPC is the VIRTUAL T2 BPC
         # derived from the invention result.
         self._bpc_data: dict = {}
-
-        # Local strategy (works before save)
-        self.local_strategy = {}
 
         self._is_updating_tree = False
 
@@ -107,8 +141,9 @@ class ScenarioEditorPage(QWidget):
     # ==========================================
 
     def _setup_ui(self):
-        # The whole page content lives in a scroll area: the right side
-        # scrolls as one unit. The app header (black bar) stays put.
+        # The whole page content lives in a scroll area: the page scrolls
+        # as one unit (tree has no own scrollbar). Шапки в новом GUI нет —
+        # заголовок страницы на уровне «OCSD Flow».
         page_layout = QVBoxLayout(self)
         page_layout.setContentsMargins(0, 0, 0, 0)
 
@@ -125,15 +160,34 @@ class ScenarioEditorPage(QWidget):
         main_layout.setContentsMargins(MARGIN, 20, MARGIN, 20)
         main_layout.setSpacing(20)
 
-        # 1. Header
+        # 0. Page title (уровень «OCSD Flow») + стрелка назад → Netting
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
+        self.btn_back = QPushButton("←")
+        self.btn_back.setProperty("class", "BackButton")
+        self.btn_back.setToolTip("Back to Netting")
+        self.btn_back.clicked.connect(self.navigate_to_netting.emit)
+        title_row.addWidget(self.btn_back)
+        title = QLabel("Plan editor")
+        title.setProperty("class", "PageTitle")
+        title_row.addWidget(title)
+        title_row.addStretch(1)
+        main_layout.addLayout(title_row)
+
+        # 1. Строка шапки (ОДНА строка — запрос 18.12.2026): Scenario
+        # name + Include in pool (сразу после поля) + Save/Delete (правый
+        # край окна). Ширина колонки меток = колонка 0 сетки формы
+        # (HEADER_LABEL_WIDTH), spacing одинаковый (FORM_SPACING) →
+        # поля сетки ниже выравниваются с полем Scenario name.
         header_layout = QHBoxLayout()
-        header_layout.setSpacing(15)
+        header_layout.setSpacing(FORM_SPACING)
+        # Отступ Save/Delete от правого края (запрос 18.12.2026:
+        # кнопки «слишком липнут к краю окна»).
+        header_layout.setContentsMargins(0, 0, 12, 0)
         self.lbl_scenario_name = QLabel("Scenario name:")
-        self.lbl_scenario_name.setFixedWidth(110)
+        self.lbl_scenario_name.setFixedWidth(HEADER_LABEL_WIDTH)
         self.input_scenario_name = QLineEdit("New scenario")
-        # Fixed (shorter) width: the row now also hosts the pool checkbox,
-        # so the name field no longer stretches - the header width is kept.
-        self.input_scenario_name.setFixedWidth(280)
+        self.input_scenario_name.setFixedWidth(SCENARIO_NAME_WIDTH)
         self.chk_pool = QCheckBox("Include in pool")
         self.chk_pool.setChecked(True)  # новые планы по умолчанию в пуле
         self.chk_pool.setToolTip(
@@ -155,38 +209,53 @@ class ScenarioEditorPage(QWidget):
         header_layout.addWidget(self.btn_delete)
         main_layout.addLayout(header_layout)
 
-        # 2. Form
+        # 2. Форма — gridsheet из ДВУХ колонок: метки в колонке 0
+        # (ширина HEADER_LABEL_WIDTH + Fixed policy — не раздувается
+        # свободным местом), ВСЕ поля и заметки в колонке 1 (AlignLeft)
+        # → левые края всех полей (Decryptor включительно) — на линии
+        # поля Scenario name (шапки). Заметки — под связанными полями,
+        # без word wrap: колонка 1 расширяется под самую длинную заметку
+        # (длина окна позволяет — все заметки в одну строку).
         form_layout = QGridLayout()
-        form_layout.setSpacing(10)
-        form_layout.setColumnStretch(1, 1)
+        form_layout.setSpacing(FORM_SPACING)
+        form_layout.setColumnMinimumWidth(0, HEADER_LABEL_WIDTH)
 
+        # Row: Produce (поле = длине Scenario name)
         form_layout.addWidget(QLabel("Produce:"), 0, 0)
         self.input_produce = QLineEdit()
         self.input_produce.setPlaceholderText("Type at least 2 letters, e.g. Gila")
-        form_layout.addWidget(self.input_produce, 0, 1, 1, 3)
+        self.input_produce.setFixedWidth(SCENARIO_NAME_WIDTH)
+        form_layout.addWidget(self.input_produce, 0, 1, Qt.AlignLeft)
 
         # Single BPC row (1 BPC per item): record label (clickable → edit)
-        # or "BPC not found" + clickable "Create". T2: T1 BPC (invention
-        # source) lives here.
+        # or "BPC not found" (TextSecondary) + "Create" сразу после (через
+        # пробел). T2: T1 BPC (invention source) lives here.
         self.lbl_bpc_field = QLabel("BPC:")
         form_layout.addWidget(self.lbl_bpc_field, 1, 0)
+        self.wid_bpc_row = QWidget()
+        bpc_row_layout = QHBoxLayout(self.wid_bpc_row)
+        bpc_row_layout.setContentsMargins(0, 0, 0, 0)
+        bpc_row_layout.setSpacing(4)
         self.lbl_bpc_value = QLabel("—")
         self.lbl_bpc_value.setProperty("class", "ScenarioLink")
         self.lbl_bpc_value.setCursor(QCursor(Qt.PointingHandCursor))
         self.lbl_bpc_value.mousePressEvent = (
             lambda event: self._on_bpc_value_clicked())
-        form_layout.addWidget(self.lbl_bpc_value, 1, 1)
+        bpc_row_layout.addWidget(self.lbl_bpc_value)
         self.lbl_bpc_create = QLabel("Create")
         self.lbl_bpc_create.setProperty("class", "ScenarioLink")
         self.lbl_bpc_create.setCursor(QCursor(Qt.PointingHandCursor))
         self.lbl_bpc_create.setVisible(False)
         self.lbl_bpc_create.mousePressEvent = (
             lambda event: self._on_bpc_create_clicked())
-        form_layout.addWidget(self.lbl_bpc_create, 1, 2)
+        bpc_row_layout.addWidget(self.lbl_bpc_create)
+        bpc_row_layout.addStretch(1)
+        form_layout.addWidget(self.wid_bpc_row, 1, 1, Qt.AlignLeft)
 
-        # Structure ME bonus (plan property): percent resolved from settings
+        # Row: Structure ME bonus (поле = длине Scenario name)
         form_layout.addWidget(QLabel("Structure ME bonus:"), 2, 0)
         self.combo_struct_bonus = QComboBox()
+        self.combo_struct_bonus.setFixedWidth(SCENARIO_NAME_WIDTH)
         for _key, _label in STRUCTURE_ME_BONUS_OPTIONS:
             self.combo_struct_bonus.addItem(_label, userData=_key)
         self.combo_struct_bonus.setToolTip(
@@ -195,76 +264,99 @@ class ScenarioEditorPage(QWidget):
         )
         self.combo_struct_bonus.currentIndexChanged.connect(
             self._trigger_realtime_update)
-        form_layout.addWidget(self.combo_struct_bonus, 2, 1, 1, 3)
+        form_layout.addWidget(self.combo_struct_bonus, 2, 1, Qt.AlignLeft)
 
-        # Row: Runs (input) + derived items hint
+        # Row 3 — пустая (разделитель секции продукт/BPC и секции объёма)
+
+        # Row: Runs (input) — заметка о выпуске ПОД полем (запрос
+        # 18.12.2026: серые заметки — под связанными полями, по образцу
+        # заметки под Decryptor)
         self.lbl_run_count = QLabel("Runs:")
         form_layout.addWidget(self.lbl_run_count, 4, 0)
         self.input_run_count = QLineEdit("1")
         self.input_run_count.setValidator(QIntValidator(1, 100000, self))
-        form_layout.addWidget(self.input_run_count, 4, 1)
+        self.input_run_count.setFixedWidth(FORM_FIELD_WIDTH)
+        form_layout.addWidget(self.input_run_count, 4, 1, Qt.AlignLeft)
         self.input_run_count.textChanged.connect(self._update_derived_info)
         self.input_run_count.textChanged.connect(self._trigger_realtime_update)
 
         self.lbl_items_hint = QLabel("→ items will be produced: —")
         self.lbl_items_hint.setProperty("class", "HintText")
-        form_layout.addWidget(self.lbl_items_hint, 4, 2, 1, 2)
+        form_layout.addWidget(self.lbl_items_hint, 5, 1, Qt.AlignLeft)
 
         # Row: Run price (work cost of ONE run). T1: поле скрыто — цена рана
         # есть свойство BPC (run_costs, BpcDialog); отображается только в
         # T2-режиме («T2 run price»).
         self.lbl_run_price = QLabel("Run price:")
-        form_layout.addWidget(self.lbl_run_price, 5, 0)
+        form_layout.addWidget(self.lbl_run_price, 6, 0)
         self.input_cost = QLineEdit("0.00")
         self.input_cost.setValidator(QDoubleValidator(0.0, 1e15, 2, self))
-        form_layout.addWidget(self.input_cost, 5, 1)
+        self.input_cost.setFixedWidth(FORM_FIELD_WIDTH)
+        form_layout.addWidget(self.input_cost, 6, 1, Qt.AlignLeft)
         self.input_cost.textChanged.connect(self._trigger_realtime_update)
         self.lbl_run_price.setVisible(False)
         self.input_cost.setVisible(False)
 
-        # Row: Invention job cost (T2 only; price of ONE invention job)
-        self.lbl_inv_run_price = QLabel("Invention run price:")
-        self.lbl_inv_run_price.setVisible(False)
-        form_layout.addWidget(self.lbl_inv_run_price, 6, 0)
-        self.input_inv_run_price = QLineEdit("0.00")
-        self.input_inv_run_price.setValidator(QDoubleValidator(0.0, 1e15, 2, self))
-        self.input_inv_run_price.setVisible(False)
-        form_layout.addWidget(self.input_inv_run_price, 6, 1)
-        self.input_inv_run_price.textChanged.connect(self._trigger_realtime_update)
-
+        # Заметка про Runs / Run price — под полями объёма
         self.lbl_form_hint = QLabel(
             "Runs = number of blueprint passes to run;\n"
             "Run price = work cost of ONE run (linear with runs)."
         )
         self.lbl_form_hint.setProperty("class", "HintText")
-        form_layout.addWidget(self.lbl_form_hint, 5, 2, 1, 2)
+        form_layout.addWidget(self.lbl_form_hint, 7, 1, Qt.AlignLeft)
+
+        # Row: Invention job cost (T2 only; price of ONE invention job)
+        self.lbl_inv_run_price = QLabel("Invention run price:")
+        self.lbl_inv_run_price.setVisible(False)
+        form_layout.addWidget(self.lbl_inv_run_price, 8, 0)
+        self.input_inv_run_price = QLineEdit("0.00")
+        self.input_inv_run_price.setValidator(QDoubleValidator(0.0, 1e15, 2, self))
+        self.input_inv_run_price.setFixedWidth(FORM_FIELD_WIDTH)
+        self.input_inv_run_price.setVisible(False)
+        form_layout.addWidget(self.input_inv_run_price, 8, 1,
+                              Qt.AlignLeft)
+        self.input_inv_run_price.textChanged.connect(self._trigger_realtime_update)
 
         # Row: BPC-derived info (read-only)
         self.lbl_bpc_info = QLabel("")
         self.lbl_bpc_info.setProperty("class", "InfoText")
-        form_layout.addWidget(self.lbl_bpc_info, 7, 1, 1, 3)
+        form_layout.addWidget(self.lbl_bpc_info, 9, 1, Qt.AlignLeft)
 
-        # --- Invention block (T2 products only): decryptor + preview ---
-        self.wid_invention = QFrame()
-        self.wid_invention.setVisible(False)
-        inv_layout = QGridLayout(self.wid_invention)
-        inv_layout.setContentsMargins(0, 0, 0, 0)
-        inv_layout.setSpacing(10)
-
+        # --- Invention block (T2 products only): строки ТОЙ ЖЕ сетки —
+        # Decryptor в колонке 1 → в одной линии с остальными полями;
+        # заметка инвента — под полем Decryptor. Видимость — по виджетам
+        # (строки со скрытыми сворачиваются). Заметки БЕЗ word wrap:
+        # колонка 1 расширяется под самую длинную заметку — все заметки
+        # в одну строку (длина окна позволяет; wrap в узкой колонке
+        # резал их на две строки без необходимости).
         self.lbl_invention_title = QLabel("Invention (T2)")
         self.lbl_invention_title.setProperty("class", "InfoTitle")
-        inv_layout.addWidget(self.lbl_invention_title, 0, 0)
+        form_layout.addWidget(self.lbl_invention_title, 10, 1, Qt.AlignLeft)
 
-        inv_layout.addWidget(QLabel("Decryptor:"), 1, 0)
+        self.lbl_decryptor = QLabel("Decryptor:")
+        form_layout.addWidget(self.lbl_decryptor, 11, 0)
         self.combo_decryptor = QComboBox()
-        inv_layout.addWidget(self.combo_decryptor, 1, 1, 1, 2)
+        self.combo_decryptor.setFixedWidth(DECRYPTOR_FIELD_WIDTH)
+        form_layout.addWidget(self.combo_decryptor, 11, 1, Qt.AlignLeft)
         self.combo_decryptor.currentIndexChanged.connect(self._trigger_realtime_update)
 
         self.lbl_invention_info = QLabel("")
         self.lbl_invention_info.setProperty("class", "HintText")
-        inv_layout.addWidget(self.lbl_invention_info, 2, 1, 1, 2)
+        form_layout.addWidget(self.lbl_invention_info, 12, 1, Qt.AlignLeft)
 
-        form_layout.addWidget(self.wid_invention, 8, 0, 1, 4)
+        self._invention_widgets = (
+            self.lbl_invention_title, self.lbl_decryptor,
+            self.combo_decryptor, self.lbl_invention_info,
+        )
+        self._set_invention_visible(False)
+
+        # Метки не растут: Fixed policy (иначе QGridLayout раздувает
+        # колонку меток свободным местом и поля уезжают вправо).
+        for row in range(form_layout.rowCount()):
+            item = form_layout.itemAtPosition(row, 0)
+            if item is not None and item.widget() is not None:
+                item.widget().setSizePolicy(QSizePolicy.Fixed,
+                                            QSizePolicy.Preferred)
 
         main_layout.addLayout(form_layout)
 
@@ -273,7 +365,9 @@ class ScenarioEditorPage(QWidget):
         line.setProperty("class", "Separator")
         main_layout.addWidget(line)
 
-        # 3. Economy block
+        # 3. Economy block — привязан к ширине редактора (запрос
+        # 18.12.2026): без фикс-ширины, VBox растягивает блок на
+        # ширину контента; HTML-таблица width='100%' заполняет его.
         self.economy_widget = QFrame()
         self.economy_widget.setObjectName("EconomyWidget")
         self.economy_widget.setVisible(False)
@@ -294,8 +388,7 @@ class ScenarioEditorPage(QWidget):
 
         # 4. Materials tree (no own scrollbar: sized to its content,
         #    the page scroll area handles scrolling). NoFrame: дерево —
-        #    часть страницы, не «блок» (рамка QSS убрана, фрейм виджета
-        #    тоже снят).
+        #    часть страницы, не «блок».
         self.tree_view = QTreeView()
         self.tree_view.setFrameShape(QFrame.NoFrame)
         self.tree_view.setAlternatingRowColors(True)
@@ -305,17 +398,27 @@ class ScenarioEditorPage(QWidget):
         self.tree_view.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.tree_view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
-        headers = ["Item", "Quantity", "Buy price (ISK)", "Sell price (ISK)", "Produce price (ISK)"]
+        # Колонки: Item / Quantity / Buy price (запрос 18.12.2026:
+        # Sell price и Produce price из дерева убраны).
+        headers = ["Item", "Quantity", "Buy price (ISK)"]
         self.tree_model = ProductionTreeModel(headers, self)
         self.tree_view.setModel(self.tree_model)
         # Сводка BPC идёт дальше по строке (текст длиннее колонки Item).
         self.tree_view.setItemDelegate(FlowingTextDelegate(self.tree_view))
 
-        self.tree_view.setColumnWidth(0, 350)
-        self.tree_view.setColumnWidth(1, 100)
-        self.tree_view.setColumnWidth(2, 120)
-        self.tree_view.setColumnWidth(3, 120)
-        self.tree_view.setColumnWidth(4, 120)
+        # Дерево — на всю ширину редактора. ПРАВИЛО (18.12.2026):
+        # колонки цен/количеств — всегда вправо (данные + заголовки).
+        # QHeaderView умеет только один alignment на все секции →
+        # заголовки вправо (defaultAlignment), колонка Item — по
+        # содержимому (заголовок у правого края своей колонки),
+        # последняя (Buy price) тянется до правого края дерева — её
+        # заголовок стоит ровно над правыми ценами.
+        header_view = self.tree_view.header()
+        header_view.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        for col in range(1, len(headers) - 1):
+            header_view.setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        header_view.setStretchLastSection(True)
+        header_view.setDefaultAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
         main_layout.addWidget(self.tree_view)
 
@@ -558,6 +661,13 @@ class ScenarioEditorPage(QWidget):
         except ValueError:
             return 1
 
+    def _set_invention_visible(self, visible: bool):
+        """Показ/скрытие invention-блока: это строки gridsheet'а, поэтому
+        переключаются виджеты поштучно (строки со скрытыми виджетами
+        сворачиваются в нулевую высоту)."""
+        for w in self._invention_widgets:
+            w.setVisible(visible)
+
     def _update_form_labels(self):
         """Switches field labels between T1 and T2 modes."""
         if self._invention:
@@ -644,9 +754,11 @@ class ScenarioEditorPage(QWidget):
             self.lbl_invention_info.setText("Invention impossible (chance <= 0)")
             return
         v = nums["virtual"]
+        # Параметры виртуального T2 BPC (runs/ME/TE) — в lbl_bpc_info
+        # (строка выше); здесь только invent-итоги — без дубля, иначе
+        # заметка не влезает в одну строку в окне 1200px.
         self.lbl_invention_info.setText(
             f"Chance {nums['chance'] * 100:.1f}%   |   "
-            f"Virtual BPC: runs {v.runs}, ME {v.me}, TE {v.te}   |   "
             f"attempts: {nums['attempts']} → T2 BPCs: {nums['t2_bpcs']}   |   "
             f"expected BPC cost: {v.expected_cost:,.0f} ISK"
         )
@@ -659,7 +771,7 @@ class ScenarioEditorPage(QWidget):
         """Detects T2 invention for the selected product; switches the form
         to single-BPC (T1) mode."""
         self._invention = None
-        self.wid_invention.setVisible(False)
+        self._set_invention_visible(False)
         self.lbl_invention_info.setText("")
 
         if not self.current_product_id:
@@ -671,7 +783,7 @@ class ScenarioEditorPage(QWidget):
             return
 
         self._invention = info
-        self.wid_invention.setVisible(True)
+        self._set_invention_visible(True)
 
         # T1 product typeid (for the T1 item job cost)
         t1_sde = get_blueprint_row(info['t1_bp_typeid'])
@@ -731,14 +843,14 @@ class ScenarioEditorPage(QWidget):
             if names:
                 self._completer.complete()
         except Exception as exc:
-            _debug(f"ERROR in _on_produce_text_edited: {exc!r}")
+            log.exception("[editor] _on_produce_text_edited failed: %r", exc)
 
     def _on_product_activated(self, text):
         _debug(f"product activated: {text!r}, in map: {text in self._product_map}")
         try:
             self._select_product(text)
         except Exception as exc:
-            _debug(f"ERROR in _on_product_activated: {exc!r}")
+            log.exception("[editor] _on_product_activated failed: %r", exc)
 
     def _select_product(self, display_name: str):
         """Common product-selection path (completer activation)."""
@@ -748,7 +860,6 @@ class ScenarioEditorPage(QWidget):
         self.input_produce.setText(display_name)
         (self.current_product_id, self.current_bp_typeid,
          self.current_activity) = self._product_map[display_name]
-        self.local_strategy = {}   # reset strategy for a new product
 
         # Changing the product "forgets" the loaded plan: Save must create a
         # NEW plan instead of overwriting the one that was open.
@@ -819,7 +930,8 @@ class ScenarioEditorPage(QWidget):
             self.lbl_tree_placeholder.setVisible(True)
 
     def _update_bpc_row_ui(self):
-        """Renders the BPC row: record label (clickable) or not-found+Create."""
+        """Renders the BPC row: record label (accent, clickable) or
+        «BPC not found» (TextSecondary) + «Create» сразу после."""
         has_product = bool(self._invention or self.current_bp_typeid)
         if self._bpc_data:
             source = self._bpc_data.get('source') or 'copy'
@@ -829,9 +941,21 @@ class ScenarioEditorPage(QWidget):
                 f"({source}, {cost:,.0f} ISK)"
             )
             self.lbl_bpc_create.setVisible(False)
+            self._set_bpc_value_style(found=True)
         else:
             self.lbl_bpc_value.setText("BPC not found")
             self.lbl_bpc_create.setVisible(has_product)
+            self._set_bpc_value_style(found=False)
+
+    def _set_bpc_value_style(self, found: bool):
+        """Found → accent-ссылка (кликабельна); not found → TextSecondary.
+        Смена динамического свойства класса требует re-polish (QSS)."""
+        lbl = self.lbl_bpc_value
+        lbl.setProperty("class", "ScenarioLink" if found else "MutedText")
+        lbl.setCursor(QCursor(Qt.PointingHandCursor if found
+                                else Qt.ArrowCursor))
+        lbl.style().unpolish(lbl)
+        lbl.style().polish(lbl)
 
     def _on_bpc_value_clicked(self):
         """Click on the BPC label → edit dialog (1 BPC per item)."""
@@ -845,7 +969,7 @@ class ScenarioEditorPage(QWidget):
             if dialog.exec():
                 self._refresh_bpc_row()
         except Exception as exc:
-            _debug(f"ERROR in _on_bpc_value_clicked: {exc!r}")
+            log.exception("[editor] _on_bpc_value_clicked failed: %r", exc)
 
     def _on_bpc_create_clicked(self):
         """Click on 'Create' → create dialog preselected with the product."""
@@ -870,7 +994,7 @@ class ScenarioEditorPage(QWidget):
             if dialog.exec():
                 self._refresh_bpc_row()
         except Exception as exc:
-            _debug(f"ERROR in _on_bpc_create_clicked: {exc!r}")
+            log.exception("[editor] _on_bpc_create_clicked failed: %r", exc)
 
     # ==========================================
     # Tree & strategy
@@ -890,7 +1014,7 @@ class ScenarioEditorPage(QWidget):
                 self._rebuild_visual_tree()
             self._calculate_and_show_economy(update_tree=False)
         except Exception as exc:
-            _debug(f"ERROR in timer update: {exc!r}")
+            log.exception("[editor] timer update failed: %r", exc)
 
     def _on_tree_expanded(self, index):
         if self._is_updating_tree:
@@ -923,33 +1047,25 @@ class ScenarioEditorPage(QWidget):
             self.tree_view.setExpanded(index, False)
             return
 
-        # Always update the local strategy
-        self.local_strategy[typeid] = expanded
-
-        # Persist collapse state (rebuilds) + live display variant
-        # (модель перерисует строку: сводка BPC vs qty/цены)
+        # чисто визуальное состояние (стратегия выведена 18.12.2026):
+        # живой вариант отображения (модель перерисует строку: сводка BPC
+        # vs qty/цены)
         self.tree_model.set_live_expanded(typeid, expanded)
 
-        # Mirror to DB when the scenario is saved
-        if self.current_scenario_id:
-            set_plan_strategy(self.current_scenario_id, typeid, produce_self=expanded)
-
-        # Тяжёлый пересчёт (resize + econ) — ОТЛОЖЕН в следующую итерацию
-        # цикла событий: внутри сигнала раскрытия QTreeView он даёт второй
-        # layout-проход поверх внутреннего обновления вида → всплеск
-        # скролла «вверх и обратно». Вариант отображения строки уже
-        # обновлён выше (мгновенная обратная связь клика); быстрые
-        # toggles склеиваются флагом.
+        # Resize — ОТЛОЖЕН в следующую итерацию цикла событий: внутри
+        # сигнала раскрытия QTreeView он даёт второй layout-проход поверх
+        # внутреннего обновления вида → всплеск скролла «вверх и
+        # обратно». Быстрые toggles склеиваются флагом. Экономика от
+        # toggles больше не зависит (стратегия выведена).
         self._toggle_recalc_pending = True
         QTimer.singleShot(0, self._on_toggle_recalc)
 
     def _on_toggle_recalc(self):
-        """Отложенный пересчёт после toggling ветвей (склеивается)."""
+        """Отложенный resize после toggling ветвей (склеивается)."""
         if not self._toggle_recalc_pending:
             return
         self._toggle_recalc_pending = False
         self._resize_tree_view()
-        self._calculate_and_show_economy(update_tree=False)
 
     def _rebuild_visual_tree(self):
         """Builds the FULL tree for rendering.
@@ -988,7 +1104,6 @@ class ScenarioEditorPage(QWidget):
                         total_product_qty=total,
                         me=me,
                         bpc_max_runs=runs_per_copy,
-                        strategy_map={},
                         depth_limit=6,
                         jobs_root_override=jobs_root,
                         structure_me_bonus=self._structure_bonus_percent(),
@@ -1014,7 +1129,6 @@ class ScenarioEditorPage(QWidget):
                     total_product_qty=total,
                     me=me,
                     bpc_max_runs=runs_per_copy,
-                    strategy_map={},
                     depth_limit=6,
                     jobs_root_override=jobs_root,
                     structure_me_bonus=self._structure_bonus_percent(),
@@ -1022,7 +1136,7 @@ class ScenarioEditorPage(QWidget):
 
             self._is_updating_tree = True
             self.tree_model.set_tree_data(tree)
-            self._apply_strategy_visual_state(self.local_strategy)
+            self._expand_all_tree()
             self._is_updating_tree = False
 
             # Remember what we built so the timer can detect staleness
@@ -1031,41 +1145,30 @@ class ScenarioEditorPage(QWidget):
 
         except Exception as exc:
             self._is_updating_tree = False
-            _debug(f"ERROR in _rebuild_visual_tree: {exc!r}")
+            log.exception("[editor] _rebuild_visual_tree failed: %r", exc)
 
-    def _apply_strategy_visual_state(self, strategy_map):
-        """Expands/collapses branches according to the strategy.
+    def _expand_all_tree(self):
+        """Раскрывает все ветви дерева (дефолтное состояние вида).
 
-        Синхронизирует И вид (setExpanded), И живой флаг модели
-        (TreeNode.is_expanded): от него зависят высота дерева (счёт
-        видимых строк — иначе дочерние строки обрезаются без скроллбара)
-        и вариант отображения строки (сводка BPC vs qty/цены).
+        Стратегия выведена (18.12.2026): сворачивание/разворачивание —
+        чисто визуальное и не сохраняется. Синхронизирует И вид
+        (setExpanded), И живой флаг модели (TreeNode.is_expanded): от
+        него зависят высота дерева (счёт видимых строк — иначе дочерние
+        строки обрезаются без скроллбара) и вариант отображения строки
+        (сводка BPC vs qty/цены).
         """
         def traverse(node, parent_index):
             for i, child in enumerate(node.children):
                 child_index = self.tree_model.index(i, 0, parent_index)
-                typeid = child.data.get("typeid")
+                self.tree_view.setExpanded(child_index, True)
+                child.is_expanded = True
+                traverse(child, child_index)
 
-                if strategy_map.get(typeid) is False:
-                    self.tree_view.setExpanded(child_index, False)
-                    child.is_expanded = False
-                else:
-                    self.tree_view.setExpanded(child_index, True)
-                    child.is_expanded = True
-                    traverse(child, child_index)
-
-        # Iterate ALL top-level nodes; a collapsed outer branch (= buying it)
-        # must survive a reload, so respect the strategy at the top level too.
         for i, top_node in enumerate(self.tree_model.root_node.children):
             top_index = self.tree_model.index(i, 0, QModelIndex())
-            typeid = top_node.data.get("typeid")
-            if strategy_map.get(typeid) is False:
-                self.tree_view.setExpanded(top_index, False)
-                top_node.is_expanded = False
-            else:
-                self.tree_view.setExpanded(top_index, True)
-                top_node.is_expanded = True
-                traverse(top_node, top_index)
+            self.tree_view.setExpanded(top_index, True)
+            top_node.is_expanded = True
+            traverse(top_node, top_index)
 
     # ==========================================
     # Save / Delete
@@ -1183,10 +1286,6 @@ class ScenarioEditorPage(QWidget):
                         f"Will produce {self._total_items():,} items."
                     )
 
-                # Save local strategy to DB
-                for tid, produce in self.local_strategy.items():
-                    set_plan_strategy(self.current_scenario_id, tid, produce)
-
                 QMessageBox.information(self, "Success", message)
 
             elif self.current_scenario_id is None:
@@ -1212,10 +1311,6 @@ class ScenarioEditorPage(QWidget):
                 self.btn_delete.setEnabled(True)
                 self.input_scenario_name.setReadOnly(False)
 
-                # Save local strategy to DB
-                for tid, produce in self.local_strategy.items():
-                    set_plan_strategy(self.current_scenario_id, tid, produce)
-
                 QMessageBox.information(
                     self, "Success",
                     f"Scenario created (ID: {new_id}).\n"
@@ -1232,9 +1327,6 @@ class ScenarioEditorPage(QWidget):
                     label=label,
                     structure_me_bonus_key=self.combo_struct_bonus.currentData(),
                 )
-                # Save local strategy to DB (was missing in this branch)
-                for tid, produce in self.local_strategy.items():
-                    set_plan_strategy(self.current_scenario_id, tid, produce)
                 _debug(
                     f"plan #{self.current_scenario_id} updated: "
                     f"run_count={run_count}"
@@ -1253,9 +1345,10 @@ class ScenarioEditorPage(QWidget):
             self._calculate_and_show_economy(update_tree=False)
 
         except ValueError as e:
+            log.warning("[editor] save validation error: %s", e)
             QMessageBox.warning(self, "Error", str(e))
         except Exception as e:
-            _debug(f"ERROR in _on_save_scenario: {e!r}")
+            log.exception("[editor] _on_save_scenario failed: %r", e)
             QMessageBox.critical(self, "Error", f"Failed to save: {e}")
 
     def _on_delete_scenario(self):
@@ -1272,7 +1365,6 @@ class ScenarioEditorPage(QWidget):
             delete_plan(self.current_scenario_id)
 
             self.current_scenario_id = None
-            self.local_strategy = {}
             self._bpc_data = {}
             self._invention = None
             self._tree_sig = None
@@ -1286,7 +1378,7 @@ class ScenarioEditorPage(QWidget):
             self.current_user_bpc_id = None
             self._update_bpc_row_ui()
             self.combo_decryptor.clear()
-            self.wid_invention.setVisible(False)
+            self._set_invention_visible(False)
             self.lbl_bpc_field.setText("BPC:")
             self.lbl_run_count.setText("Runs:")
             self.lbl_run_price.setText("Run price:")
@@ -1336,7 +1428,8 @@ class ScenarioEditorPage(QWidget):
                 if self._current_t1_bp_typeid() is not None:
                     err = "Invention impossible (chance <= 0)"
                 self.lbl_eco_stats.setText(
-                    f"<b>Invention:</b> <span style='color: #d94848;'>{err}</span>"
+                    "<b>Invention:</b> "
+                    f"<span style='color: {PALETTE['AccentColorRed']};'>{err}</span>"
                 )
                 self.economy_widget.setVisible(True)
                 return
@@ -1350,7 +1443,8 @@ class ScenarioEditorPage(QWidget):
             if total_qty < 1:
                 # Invention produced 0 T2 BPCs - nothing to manufacture
                 self.lbl_eco_stats.setText(
-                    "<b>Invention:</b> <span style='color: #d94848;'>"
+                    "<b>Invention:</b> "
+                    f"<span style='color: {PALETTE['AccentColorRed']};'>"
                     "0 T2 BPCs produced — no production to calculate</span>"
                 )
                 self.economy_widget.setVisible(True)
@@ -1363,7 +1457,6 @@ class ScenarioEditorPage(QWidget):
                 total_product_qty=total_qty,
                 me=me,
                 bpc_max_runs=runs_per_copy,
-                strategy_map=self.local_strategy,  # local strategy wins
                 depth_limit=6,
                 jobs_root_override=jobs_root,
                 structure_me_bonus=self._structure_bonus_percent(),
@@ -1409,8 +1502,13 @@ class ScenarioEditorPage(QWidget):
             buy_red = PALETTE["AccentColorRed"]            # purchase prices
             bpc_blue = PALETTE["AccentColorBlue"]          # BPC
             jobs_orange = PALETTE["AccentColorOrange"]     # production jobs
-            note_style = "font-size: 8pt; font-style: italic;"
+            note_style = f"font-size: {HTML_NOTE_SIZE}; font-style: italic;"
+            profit_style = f"font-size: {HTML_PROFIT_SIZE};"
 
+            # Все ячейки — single-line: Qt rich text иначе трактует
+            # переносы строк/отступы внутри <td> (содержимое на отдельной
+            # строке с отступом давало сдвиг суммы PROFIT относительно
+            # других сумм — запрос 18.12.2026).
             text = f"""
             <table width='100%' cellspacing='5'>
                 <tr>
@@ -1422,22 +1520,14 @@ class ScenarioEditorPage(QWidget):
                 <tr>
                     <td></td>
                     <td></td>
-                    <td align='right' style='{note_style} color: {tax_green};'>
-                        Broker's fee ({broker_pct:g}%):
-                    </td>
-                    <td align='right' style='{note_style} color: {tax_green};'>
-                        -{report.broker_fee_sales_isk:,.0f} ISK
-                    </td>
+                    <td align='right' style='{note_style} color: {tax_green};'>Broker's fee ({broker_pct:g}%):</td>
+                    <td align='right' style='{note_style} color: {tax_green};'>-{report.broker_fee_sales_isk:,.0f} ISK</td>
                 </tr>
                 <tr>
                     <td></td>
                     <td></td>
-                    <td align='right' style='{note_style} color: {tax_green};'>
-                        Sales tax ({sales_tax_pct:g}%):
-                    </td>
-                    <td align='right' style='{note_style} color: {tax_green};'>
-                        -{report.sales_tax_isk:,.0f} ISK
-                    </td>
+                    <td align='right' style='{note_style} color: {tax_green};'>Sales tax ({sales_tax_pct:g}%):</td>
+                    <td align='right' style='{note_style} color: {tax_green};'>-{report.sales_tax_isk:,.0f} ISK</td>
                 </tr>
                 <tr>
                     <td><b>Launches:</b></td>
@@ -1448,12 +1538,8 @@ class ScenarioEditorPage(QWidget):
                 <tr>
                     <td></td>
                     <td></td>
-                    <td align='right' style='{note_style} color: {tax_red};'>
-                        Broker's fee ({broker_pct:g}%):
-                    </td>
-                    <td align='right' style='{note_style} color: {tax_red};'>
-                        -{report.broker_fee_purchase_isk:,.0f} ISK
-                    </td>
+                    <td align='right' style='{note_style} color: {tax_red};'>Broker's fee ({broker_pct:g}%):</td>
+                    <td align='right' style='{note_style} color: {tax_red};'>-{report.broker_fee_purchase_isk:,.0f} ISK</td>
                 </tr>
                 <tr>
                     <td></td>
@@ -1470,10 +1556,8 @@ class ScenarioEditorPage(QWidget):
                 <tr>
                     <td></td>
                     <td></td>
-                    <td align='right' style='font-size: 14pt;'><b>PROFIT:</b></td>
-                    <td align='right' style='font-size: 14pt; font-weight: bold; color: {color};'>
-                        {profit:,.0f} ISK ({margin:.1f}%)
-                    </td>
+                    <td align='right' style='{profit_style} font-weight: bold;'><b>PROFIT:</b></td>
+                    <td align='right' style='{profit_style} font-weight: bold; color: {color};'>{profit:,.0f} ISK ({margin:.1f}%)</td>
                 </tr>
             </table>
             """
@@ -1486,12 +1570,43 @@ class ScenarioEditorPage(QWidget):
 
         except Exception as exc:
             self._is_updating_tree = False
-            _debug(f"ERROR in _calculate_and_show_economy: {exc!r}")
-
+            log.exception("[editor] _calculate_and_show_economy failed: %r", exc)
 
     # ==========================================
-    # Loading an existing scenario
+    # Loading / resetting
     # ==========================================
+
+    def reset_to_new(self):
+        """Сбрасывает форму в новый план (кнопка «Add plan» на вкладке
+        Production вкладки Netting)."""
+        self.current_scenario_id = None
+        self.current_product_id = None
+        self.current_bp_typeid = None
+        self.current_user_bpc_id = None
+        self.current_activity = 'manufacturing'
+        self._bpc_data = {}
+        self._invention = None
+        self._tree_sig = None
+        self._product_map = {}
+        self._completer_model.setStringList([])
+        self.input_scenario_name.setText("New scenario")
+        self.input_scenario_name.setReadOnly(False)
+        self.chk_pool.setChecked(True)
+        self.btn_delete.setEnabled(False)
+        self.input_produce.clear()
+        self.combo_decryptor.clear()
+        self._set_invention_visible(False)
+        self.input_run_count.setText("1")
+        self.input_cost.setText("0.00")
+        self._update_form_labels()
+        self._update_bpc_row_ui()
+        self._apply_bpc_fields(None)
+        self._is_updating_tree = True
+        self.tree_model.set_tree_data([])
+        self._is_updating_tree = False
+        self.economy_widget.setVisible(False)
+        self.tree_view.setVisible(False)
+        self.lbl_tree_placeholder.setVisible(True)
 
     def load_scenario(self, scenario_id: int):
         """Loads an existing scenario into the form (native plan API)."""
@@ -1511,9 +1626,6 @@ class ScenarioEditorPage(QWidget):
             if self.combo_struct_bonus.itemData(i) == bonus_key:
                 self.combo_struct_bonus.setCurrentIndex(i)
                 break
-
-        # Load strategy from DB into local state
-        self.local_strategy = get_plan_strategy(scenario_id)
 
         # Активность плана (manufacturing/reaction) — для реакция-планов
         # get_blueprint_row должен искать продукт под активной реакция-BP.

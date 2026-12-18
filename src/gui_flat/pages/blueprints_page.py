@@ -1,32 +1,31 @@
-"""Blueprints page: browser of user BPC/reaction records (Global-tree-plus).
+"""Blueprints page (волна 1): браузер записей BPC/reaction.
 
-Tree: category → group → record (kind bpc/reaction; bpo not shown).
-Row: clickable item name (blue — BPC accent) + runs, run_price, me, te.
-Reactions: no me/te (has_me=0). Empty run_price → «—».
-"Create BPC" button → dialog (create mode); click on a record → dialog
-(edit mode). Dialogs are implemented in step 3; hooks and logging live here.
+Порт из src/gui/pages/blueprints_page.py — логика как есть (дерево
+категория → группа → запись, клик по записи → BpcDialog edit, кнопка
+Create → диалог), стилизация под новую тему. Диалог — порт
+src/gui/dialogs/new_bpc.py (gui_flat/dialogs/new_bpc.py).
 """
 import logging
 
-from PySide6.QtGui import QBrush, QColor, QStandardItem, QStandardItemModel
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QBrush, QColor, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
     QHBoxLayout, QHeaderView, QLabel, QPushButton,
     QTreeView, QVBoxLayout, QWidget,
 )
 
 import src.db.db_manager as dbm
-from src.gui.dialogs.new_bpc import BpcDialog
-from src.gui.theme import PALETTE
+from src.gui_flat.dialogs.new_bpc import BpcDialog
+from src.gui_flat.style.theme import PALETTE
 
-log = logging.getLogger("ocsd.gui.blueprints")
+log = logging.getLogger("ocsd.gui_flat.blueprints")
 
 MARGIN = 24
 COLS = ("Item", "Runs", "Run cost", "ME", "TE")
 
 
 class BlueprintsPage(QWidget):
-    """Browser of user blueprint records (BPC/reaction)."""
+    """Браузер записей пользовательских чертежей (BPC/reaction)."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -133,7 +132,7 @@ class BlueprintsPage(QWidget):
         name_item.setEditable(False)
         name_item.setData((row.get("bp_typeid"), kind), Qt.UserRole)
         name_item.setToolTip(f"BP {row.get('bp_typeid')} · {kind}")
-        # BPC accent — blue (UI color convention)
+        # BPC accent — blue (цветовая конвенция UI; ссылка на theme, не литерал)
         name_item.setForeground(
             QBrush(QColor(PALETTE["AccentColorBlue_light"])))
 

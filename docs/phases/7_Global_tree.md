@@ -1,7 +1,7 @@
 # Фаза 7 — Global-tree: остаток (deferred)
 
 Статус: **deferred** — активный scope закрыт в `../archive/7_Global-tree-plus.md`
-(Blueprints UI, BpcDialog, run/ME/BPC-cost) и в `phases/8_MRP_netting.md`
+(Blueprints UI, BpcDialog, run/ME/BPC-cost) и в `archive/8_MRP_netting.md`
 (глобальный неттинг, склад, MRP Фазы A/B).
 Читать при: работа над слоями компонентов (рефайн / топливо) или
 возвращением к deferred-scope.

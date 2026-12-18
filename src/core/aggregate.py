@@ -38,7 +38,6 @@ from src.db.db_manager import (
     get_pool_plans,
     get_blueprint_entry,
     get_blueprint_row,
-    get_plan_strategy,
     get_plan_invention,
     get_run_price,
     get_item_name,
@@ -181,7 +180,6 @@ def _plan_context(plan: Dict[str, Any], region_id: int) -> Dict[str, Any]:
 
 def _build_plan_tree(plan: Dict[str, Any], ctx: Dict[str, Any], region_id: int):
     """Builds the production tree for one plan (invention-aware)."""
-    strategy = get_plan_strategy(plan['id']) or None
     vol = ctx['volume']
     bonus = resolve_structure_me_bonus(plan.get('structure_me_bonus_key'))
     return build_scenario_tree(
@@ -189,7 +187,6 @@ def _build_plan_tree(plan: Dict[str, Any], ctx: Dict[str, Any], region_id: int):
         total_product_qty=max(1, int(vol.total_items)),
         me=vol.me,
         bpc_max_runs=vol.runs_per_copy,
-        strategy_map=strategy,
         region_id=region_id,
         jobs_root_override=vol.jobs_root,
         structure_me_bonus=bonus,

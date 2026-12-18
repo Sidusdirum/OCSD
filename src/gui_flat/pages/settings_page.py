@@ -1,26 +1,26 @@
-"""Settings page: global application settings (app_settings).
+"""Settings page (волна 1): глобальные настройки приложения (app_settings).
 
-Taxes, structure ME bonuses (percent, applied after BPC ME to the root
-product) and the global Skills & Implants invention bonus. Everything is
-global (one app_settings row) per the current product decision.
+Порт из src/gui/pages/settings_page.py — логика как есть (единая строка
+app_settings: налоги, структурные ME-бонусы, извент-бонус), стилизация
+под новую тему (qss-классы, без литералов).
 """
 import logging
 
+from PySide6.QtGui import QDoubleValidator
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QGridLayout, QLabel, QLineEdit,
     QPushButton, QMessageBox, QScrollArea, QFrame,
 )
-from PySide6.QtGui import QDoubleValidator
 
 from src.db.db_manager import get_app_settings, update_app_settings
 
-log = logging.getLogger("ocsd.gui.settings")
+log = logging.getLogger("ocsd.gui_flat.settings")
 
 MARGIN = 24
 
 
 class SettingsPage(QWidget):
-    """Form for the global application settings."""
+    """Форма глобальных настроек приложения."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -43,7 +43,7 @@ class SettingsPage(QWidget):
         layout.setSpacing(16)
 
         title = QLabel("Settings")
-        title.setProperty("class", "CardTitle")
+        title.setProperty("class", "PageTitle")
         layout.addWidget(title)
 
         form = QGridLayout()

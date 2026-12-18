@@ -23,7 +23,6 @@ MARKET_DB_PATH = SQL_DIR / "Market.sqlite"
 DEFAULT_TABLES = [
     "production_plan",
     "blueprint",
-    "plan_strategy",
     "plan_invention",
     "run_costs",
     "app_settings",

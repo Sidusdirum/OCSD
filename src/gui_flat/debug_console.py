@@ -5,7 +5,7 @@ debug_console.py — отладочная панель приложения.
 logging (логгеры "ocsd.*" и корневой), показывает уровень/модуль/сообщение.
 
 Использование в main_window.py:
-    from src.gui.debug_console import DebugConsole, install_debug_logging, setup_core_logging
+    from src.gui_flat.debug_console import DebugConsole, install_debug_logging, setup_core_logging
 
     setup_core_logging()
     self.debug_console = DebugConsole()

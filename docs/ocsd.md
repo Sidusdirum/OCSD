@@ -17,8 +17,8 @@ profit.py и агрегатора. Текущий статус и следующ
 ## 2. Структура проекта
 
     OCSD_Flow/
-    ├── main.py                      # Точка входа (PySide6)
-    ├── assets/fonts/                # Шрифты для UI
+    ├── main.py                      # Точка входа (PySide6; gui_flat)
+    ├── assets/fonts/                # Шрифты для UI (OpenMono)
     ├── scripts/
     │   ├── setup_sql.py             # Схема трёх БД (Main/SDE/Market; decryptors захардкожены)
     │   ├── setup_staticdata.py      # Загрузка SDE (JSONL → нормализованные таблицы)
@@ -34,9 +34,10 @@ profit.py и агрегатора. Текущий статус и следующ
     │   ├── CHANGELOG.md             # Хронология «сделано» по датам
     │   ├── esi.md / skills.md / te.md / run_price.md
     │   ├── phases/                  # Активные / отложенные фазы
-    │   │   ├── 7_Global_tree.md     # deferred: слои компонентов
-    │   │   └── 8_MRP_netting.md     # active: remainder deep-chain MRP
-    │   └── archive/                 # Завершённые фазы (не читать)
+    │   │   └── 7_Global_tree.md     # deferred: слои компонентов (следующая работа)
+    │   └── archive/                 # Завершённые фазы (НЕ читать без явной
+    │                                #   причины): 5, 6, 7_Global-tree-plus,
+    │                                #   8_MRP_netting, 9_New_gui (18.12.2026)
     ├── src/
     │   ├── core/
     │   │   ├── tree_builder.py      # Per-node дерево производства (+ цены узлов)
@@ -44,24 +45,34 @@ profit.py и агрегатора. Текущий статус и следующ
     │   │   │                        #   derive_plan_volume — единый источник объёма
     │   │   ├── profit.py            # Экономика плана (material/bpc/jobs/revenue)
     │   │   ├── aggregate.py         # Пул активных планов → PoolReport
-    │   │   ├── global_netting.py    # Глобальный неттинг (Фазы A/B); compute_global_netting
+    │   │   ├── global_netting.py    # Глобальный неттинг (Фазы A/B, deep-chain); compute_global_netting
     │   │   └── blueprints.py        # Менеджер пользовательских чертежей и планов
     │   ├── db/
     │   │   ├── db_manager.py        # Все запросы; commit в get_connection
     │   │   └── market.py            # Цены и регионы
-    │   ├── gui/
-    │   │   ├── main_window.py       # Окно, сайдбар, отладочная панель
+    │   ├── gui_flat/                # GUI (фаза 9): единственный GUI
+    │   │                            #   (старый src/gui удалён 18.12.2026)
+    │   │   ├── main_window.py       # Окно: сайдбар «OCSD Flow» + stack +
+    │   │   │                        #   отладочная панель (скрыта по умолчанию)
     │   │   ├── debug_console.py     # Лог-панель (logging handler для Qt)
-    │   │   ├── theme.py / style_loader.py / window_chrome.py / styles/ # Стиль UI
-    │   │   ├── models/tree_model.py # QTreeView модель (5 колонок с ценами)
-    │   │   ├── dialogs/new_bpc.py   # Создание BPC
+    │   │   ├── window_chrome.py     # Тёмный title bar Windows
+    │   │   ├── sample.py            # Шаблон UI (только анализ, НЕ менять)
+    │   │   ├── style/               # theme.py (палитра + шрифты) + main.qss
+    │   │   │                        #   + style_loader (подстановка @Name)
+    │   │   ├── models/tree_model.py # QTreeView модель (3 колонки: Item/
+    │   │   │                        #   Quantity/Buy price; числовые
+    │   │   │                        #   колонки вправо; цены до сотых)
+    │   │   ├── dialogs/new_bpc.py   # BpcDialog (создание/правка BPC/reaction)
     │   │   └── pages/
-    │   │       ├── overview.py      # Пул-отчёт (PoolReport) + список планов
-    │   │       ├── blueprints_page.py # Вкладка Blueprints (создание, редактирование, обзор BPC)
-    │   │       ├── scenario_editor.py # Редактор планов (per-plan UI, T1+T2+reaction)
-    │   │       ├── netting_page.py  # Вкладка Netting (производство / закупка)
-    │   │       └── settings_page.py # Глобальные настройки (налоги, бонусы)
-    │   ├── gui-flat/                # Шаблон нового UI (sample.py) — переезд после deep-chain MRP
+    │   │       ├── overview_page.py     # Сводка пула + строки планов (заглушка
+    │   │       │                        #   миграции: минимум функциональности)
+    │   │       ├── scenario_editor_page.py # Plan editor (T1+T2+reaction;
+    │   │       │                        #   стратегия выведена — сворачивание
+    │   │       │                        #   визуальное)
+    │   │       ├── blueprints_page.py   # Blueprints (создание/правка/обзор записей)
+    │   │       ├── netting_page.py      # Netting «Demand across all plans»
+    │   │       │                        #   (Production/Invent/Components/Buy/Output)
+    │   │       └── settings_page.py     # Глобальные настройки (налоги, бонусы)
     │   └── esi/                     # ESI-клиент (async, ETag-кеш)
     └── data/
         ├── sql/Main.sqlite          # Пользовательские данные (планы/BPC/настройки)
@@ -145,7 +156,8 @@ BpcDialog._resolve_item_selection блокирует defensively с сообще
   см. 4.7.2).
 - ВНИМАНИЕ (T2-планы): run_count означает инвент-ПОПЫТКИ (раны) T1 BPC —
   источника инвента; attempts = run_count (см. 4.7.1).
-- plan_strategy: {plan_id, typeid, produce_self} — стратегия закупок/производства.
+- plan_strategy УДАЛЁН из схемы (увод 18.12.2026): per-plan стратегия
+  выведена — производство = план; см. 4.4.
 - plan_invention (1:1 с планом, только T2) — СТРУКТУРНЫЕ параметры:
   t1_bp_typeid, datacore_a/b (typeid+qty), decryptor_typeid, t2_bp_typeid,
   t2_product_typeid. Цены ранов здесь НЕ хранятся (решение №2, 16.12.2026):
@@ -262,11 +274,11 @@ activity='reaction' (has_me=0). Сырьё масштабируется на ф�
     raw_per_job  = ceil(raw_need / jobs)   # округление вверх — физично
 
 Deep expansion (17.12.2026): сырьё реакции с собственным reaction-
-рецептом И производством (запись reaction или явная стратегия True) —
-вложенный reaction-узел со своим сырьём (рекурсия до depth_limit,
-visited по recipe-BP; правило «производство требует записи» то же, что у
-компонентов). Сырьё без рецепта / без записи / без стратегии — закупочный
-лист. Имя узла выставляет вызывающий слой (bulk-имена).
+рецептом И производством (запись reaction) — вложенный reaction-узел со
+своим сырьём (рекурсия до depth_limit, visited по recipe-BP; правило
+«производство требует записи» то же, что у компонентов). Сырьё без
+рецепта / без записи — закупочный лист. Имя узла выставляет вызывающий
+слой (bulk-имена).
 
 Отображение вложенных узлов — общее для реакций (развёрнутая ветка с
 записью → сводка «N runs; P ISK/run», имя AccentColorReaction;
@@ -277,18 +289,28 @@ visited по recipe-BP; правило «производство требует
 починки перед GUI-шагом. Стратегия развития реакций (пер-айтем vs пулинг в
 агрегации) зафиксирована в 7_Global_tree.md §4.
 
-### 4.4. Стратегия компонентов
+### 4.4. Стратегия компонентов — УВЕДЕНА (18.12.2026)
 
-plan_strategy: {typeid: produce_self}. В GUI — раскрытие/сворачивание ветки
-(раскрыта = производим, свёрнута = покупаем). До сохранения живёт в памяти
-(local_strategy). Состояние свёрнутости переживает перестроения дерева и
-восстанавливается по стратегии для ВСЕХ корней (в т.ч. top-level).
+plan_strategy: {typeid: produce_self} — пер-план механизм управления
+«производим/закупаем» (раскрытие/сворачивание ветки в GUI: раскрыта =
+производим, свёрнута = покупаем). Уведён полностью (решение пользователя,
+18.12.2026; development.md решение 14):
 
-Дефолт (16.12.2026): производство требует записи — компонент: запись
-BPC; реакция: запись reaction (17.12.2026). Без записи — закуплен
-(produce_self=False; UI-гард запрещает разворачивать такие ветви).
-Явная стратегия переопределяет дефолт.
-Правило едино для всех потребителей (редактор + пул) — tree_builder.
+- Производство управляется созданием планов: produced(X) = есть план на X
+  (выпуск > 0) — чистый MRP (фаза 8).
+- Сворачивание/разворачивание дерева в редакторе — чисто визуальное: не
+  сохраняется, на расчёт не влияет (дерево по умолчанию раскрыто полностью,
+  `_expand_all_tree`).
+- Удалены: таблица plan_strategy (+ индекс), функции db_manager
+  (set/get/clear_plan_strategy), параметр strategy_map (tree_builder /
+  aggregate / global_netting), обвязка UI редактора.
+- Старый GUI (src/gui) удалён 18.12.2026 (вместе с old_main.py; общие
+  модули debug_console/window_chrome/tree_model перенесены в gui_flat).
+
+Действующее правило (без стратегии): производство требует записи —
+компонент: запись BPC; реакция: запись reaction (16.12/17.12.2026). Без
+записи — закуплен (produce_self=False; UI-гард запрещает разворачивать
+такие ветви). Правило едино для всех потребителей — tree_builder.
 
 ### 4.5. Цены в узлах дерева (display-колонки)
 
@@ -532,6 +554,13 @@ tests/test_aggregate_reactions.py.
 
 ## 6. GUI: ключевые особенности
 
+> Раздел описывает СТАРЫЙ GUI (src/gui) — УДАЛЁН 18.12.2026 (фаза 9);
+> раздел — историческая справка. Новый GUI: `src/gui_flat` (стили —
+> style/theme.py + main.qss; сайдбар «OCSD Flow» без Scenarios; шапки
+> нет; отладочная панель скрыта по умолчанию; Plan editor без стратегии —
+> см. 4.4; неттинг «Netting» с вкладками Production/Invent/Components/
+> Buy/Output).
+
 - Тёмная тема (Fusion + Dark scheme), сайдбар, QStackedWidget, тёмная
   шапка Windows (DwmSetWindowAttribute). Шапка приложения фиксирована.
 - Отладочная панель внизу окна (кнопка «Показать ▲»).
@@ -641,7 +670,8 @@ Main.sqlite — планы / BPC / run_costs / настройки остаютс
 
 - Время производства — только по корневому чертежу (`time_seconds` в
   себестоимость не входит).
-- Стратегия компонентов глобальна по `typeid` (не по пути в дереве).
+- Стратегия компонентов выведена (18.12.2026): производство = план;
+  сворачивание/разворачивание дерева — визуальное (см. 4.4).
 - `cost_bpc` аддитивно включает `bpc_cost` компонентных BPC (без налога);
   разбивка `attempt_cost` инвента — поля в `VirtualT2BPC` / `ProfitReport`.
 - Перебор при неполном заполнении джобы (и остаток T1 BPC после floor) —
@@ -655,4 +685,5 @@ published-фильтра, ME/TE-гардов реакций и др. — `develo
 ## 10. Дорожная карта (фазы)
 
 Полная карта фаз, решения и Known Issues — docs/development.md (§3, §5).
-Кратко: **Global-tree → чистка при необходимости → миграция в новый GUI (`src/gui-flat/`).
+Кратко: Global-tree → чистка → миграция в новый GUI (`src/gui_flat/`) —
+ЗАВЕРШЕНА 18.12.2026 (фаза 9; остаток — отложенные пункты 9_New_gui.md).

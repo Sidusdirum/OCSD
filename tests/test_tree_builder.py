@@ -109,20 +109,6 @@ def test_tree_prices_missing(db):
     assert "sell_price" not in node
     assert "produce_price" not in node
 
-def test_tree_strategy_buy_nodes(db):
-    """Узлы 'покупаем' (produce=False) не имеют produce_price."""
-    _seed_sde(db)
-    _seed_price(db, 111, min_sell=100.0, max_buy=90.0)
-
-    tree = build_scenario_tree(
-        bp_typeid=500, total_product_qty=10, me=0, bpc_max_runs=10,
-        strategy_map={111: False},
-    )
-    node = tree[0]
-    assert node["produce"] is False
-    assert node["buy_price"] == pytest.approx(90.0)
-    assert "produce_price" not in node
-
 def test_tree_prices_consistent_with_profit(db):
     """Дерево: buy за единицу; profit.cost_materials = закупка на весь объём."""
     _seed_sde(db)

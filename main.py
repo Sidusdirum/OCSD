@@ -1,33 +1,16 @@
+"""Точка входа GUI (фаза 9, gui_flat).
+
+Bootstrap: логирование, тёмная схема + Fusion, шрифты OpenMono (шаблон),
+qss из gui_flat/style. Старый GUI (src/gui) снят 18.12.2026.
+"""
 import sys
-from pathlib import Path
-from PySide6.QtWidgets import QApplication
-from PySide6.QtGui import QFontDatabase, QFont, QGuiApplication
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import QApplication
 
-from src.gui.main_window import MainWindow
-from src.gui.style_loader import load_stylesheet
-
-from src.gui.debug_console import setup_core_logging
-
-
-def load_roboto_font():
-    base_dir = Path(__file__).resolve().parent
-    font_dir = base_dir / "assets" / "fonts"
-    font_files = ["Roboto-Regular.ttf", "Roboto-Medium.ttf"]
-    loaded_ids = []
-
-    for font_file in font_files:
-        font_path = font_dir / font_file
-        if font_path.exists():
-            font_id = QFontDatabase.addApplicationFont(str(font_path))
-            if font_id != -1:
-                loaded_ids.append(font_id)
-
-    if loaded_ids:
-        families = QFontDatabase.applicationFontFamilies(loaded_ids[0])
-        if families:
-            app_font = QFont(families[0], 10)
-            QApplication.instance().setFont(app_font)
+from src.gui_flat.main_window import MainWindow
+from src.gui_flat.style.style_loader import load_stylesheet, load_fonts
+from src.gui_flat.debug_console import setup_core_logging
 
 
 def main():
@@ -35,20 +18,13 @@ def main():
 
     app = QApplication(sys.argv)
 
-    # === ВАРИАНТ 1: Официальный API Qt (тёмная схема) ===
-    # Работает на Qt 6.8+ (у тебя 6.12). Устанавливает тёмную схему для приложения.
-    # Это должно заставить Qt попросить Windows перерисовать шапку в тёмном режиме.
+    # Тёмная схема (Qt 6.8+) + Fusion (корректные палитры на Windows).
     QGuiApplication.styleHints().setColorScheme(Qt.ColorScheme.Dark)
-
-    # На Windows стандартный стиль "windowsvista" может игнорировать тёмную схему.
-    # Переключаем на "Fusion", который корректно работает с палитрами и тёмными темами.
     app.setStyle("Fusion")
 
-    load_roboto_font()
-
-    # Загружаем стили
-    qss = load_stylesheet("main.qss")
-    app.setStyleSheet(qss)
+    # Шрифты (OpenMono) и стили — gui_flat/style (стилевая дисциплина).
+    load_fonts(app)
+    app.setStyleSheet(load_stylesheet("main.qss"))
 
     window = MainWindow()
     window.show()

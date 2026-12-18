@@ -11,7 +11,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE_DIR))
 
 from PySide6.QtWidgets import QApplication
-from src.gui.debug_console import DebugConsole, QtLogHandler
+from src.gui_flat.debug_console import DebugConsole, QtLogHandler
 
 
 @pytest.fixture(scope="module")

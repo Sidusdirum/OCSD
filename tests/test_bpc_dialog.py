@@ -25,7 +25,7 @@ sys.path.insert(0, str(BASE_DIR))
 from PySide6.QtWidgets import QApplication
 
 import src.db.db_manager as dbm
-from src.gui.dialogs.new_bpc import BpcDialog
+from src.gui_flat.dialogs.new_bpc import BpcDialog
 
 
 @pytest.fixture(scope="module")

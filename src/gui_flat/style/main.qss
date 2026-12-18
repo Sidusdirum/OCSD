@@ -1,44 +1,36 @@
-/* Общие стили */
+/* gui_flat — все стили нового GUI. @Name подставляет style_loader из
+   theme.PALETTE. Литералы цветов/шрифтов в коде страниц запрещены —
+   только эти классы и objectName-идентификаторы. */
+
+/* === БАЗА === */
 QWidget {
     background-color: @MainBackground;
     color: @TextPrimary;
-    font-family: "Roboto";
+    font-family: "OpenMono";
     font-size: 10pt;
 }
 
-/* === ВЕРХНЯЯ ШАПКА (единая, черная) === */
-#TopNav {
-    background-color: #000000;
-    border-bottom: 1px solid @MainFrameDark;
-}
-
-/* Все дочерние элементы шапки должны быть прозрачными */
-#TopNav QWidget, #TopNav QLabel {
-    background-color: transparent;
-}
-
-#LogoText {
-    font-size: 16pt;
-    font-weight: bold;
-    color: @TextHeader;
-}
-
-#NavText {
-    font-size: 12pt;
-    color: @TextPrimary;
-}
-
-/* === САЙДБАР === */
+/* === САЙДБАР (заголовок «OCSD Flow» + вкладки с отступом + Settings внизу) === */
 #Sidebar {
     background-color: @WindowBackground;
     border-right: 1px solid @MainFrameDark;
+}
+
+.SidebarTitle {
+    font-size: 16pt;
+    font-weight: bold;
+    color: @TextHeader;
+    background-color: transparent;
+    padding-left: 16px;
+    padding-top: 20px;
+    padding-bottom: 16px;
 }
 
 .SidebarGroup {
     font-size: 11pt;
     font-weight: bold;
     color: @TextSecondary;
-    padding-left: 24px;
+    padding-left: 32px;
     padding-top: 15px;
     padding-bottom: 5px;
     background-color: transparent;
@@ -50,7 +42,7 @@ QPushButton.SidebarBtn {
     color: @TextPrimary;
     text-align: left;
     font-size: 10pt;
-    padding: 8px 0px 8px 24px;
+    padding: 8px 0px 8px 32px;
 }
 
 QPushButton.SidebarBtn:hover {
@@ -60,13 +52,65 @@ QPushButton.SidebarBtn:hover {
 QPushButton.SidebarBtn:checked {
     background-color: @MainFrameLight;
     border-left: 3px solid @AccentColorBlue;
-    padding-left: 21px; /* 24 - 3 */
+    padding-left: 29px; /* 32 - 3 */
     font-weight: bold;
 }
 
 /* === КОНТЕНТ === */
 #ContentArea {
     background-color: @MainBackground;
+}
+
+/* === ЗАГОЛОВКИ (уровень «OCSD Flow») === */
+.PageTitle {
+    font-size: 16pt;
+    font-weight: bold;
+    color: @TextHeader;
+    background-color: transparent;
+}
+
+/* Стрелка «←» перед заголовком страницы (Plan editor → Netting) */
+QPushButton.BackButton {
+    background: transparent;
+    border: none;
+    color: @TextPrimary;
+    font-size: 14pt;
+    padding: 0 4px 0 0;
+}
+QPushButton.BackButton:hover {
+    color: @AccentColorBlue;
+}
+
+/* Приглушённый текст (BPC not found) */
+.MutedText {
+    color: @TextSecondary;
+    background-color: transparent;
+}
+
+.CardTitle {
+    font-size: 14pt;
+    font-weight: bold;
+    color: @TextHeader;
+    background-color: transparent;
+}
+
+/* === ВНУТРЕННИЕ ВКЛАДКИ (волна 2: неттинг «Потребность по всем планам») === */
+QPushButton.TabButton {
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    color: @TextSecondary;
+    padding: 10px 24px;
+    font-weight: bold;
+}
+
+QPushButton.TabButton:hover {
+    color: @TextPrimary;
+}
+
+QPushButton.TabButton:checked {
+    color: @TextHeader;
+    border-bottom: 2px solid @AccentColorBlue;
 }
 
 /* === ФОРМЫ === */
@@ -88,6 +132,11 @@ QComboBox QAbstractItemView {
     border: 1px solid @MainFrameLight;
     selection-background-color: @AccentColorBlue;
     selection-color: white;
+}
+
+/* Read-only поле (предмет в диалоге BPC) */
+QLineEdit.ReadOnlyField {
+    color: @TextSecondary;
 }
 
 /* === КНОПКИ === */
@@ -124,23 +173,25 @@ QPushButton.danger:disabled {
     background-color: @WindowBackground;
 }
 
-#DialogTitle {
-    font-size: 14pt;
-    font-weight: bold;
-    color: @TextHeader;
-    background-color: transparent;
-}
-
-/* Поля внутри диалога должны иметь фон WindowFrameDark */
 #NewBPCDialog QLineEdit, #NewBPCDialog QComboBox {
     background-color: @WindowFrameDark;
     border: 1px solid @WindowFrameLight;
 }
 
-/* Заголовки лейблов внутри диалога */
 #NewBPCDialog QLabel {
     background-color: transparent;
     color: @TextPrimary;
+}
+
+/* Предупреждения диалога (мультипличность BP / существующая запись) */
+#NewBPCDialog QLabel.WarningText {
+    color: @AccentColorOrange;
+    font-weight: bold;
+}
+
+/* Read-only поле предмета внутри диалога */
+#NewBPCDialog QLineEdit.ReadOnlyField {
+    color: @TextSecondary;
 }
 
 #EconomyWidget {
@@ -153,25 +204,23 @@ QPushButton.danger:disabled {
     background-color: transparent;
 }
 
-/* === ДЕРЕВО МАТЕРИАЛОВ === */
-/* Без рамки: дерево — часть страницы (один скроллинг на весь редактор),
-   не «своё поле». Высота фиксируется по контенту (editor._resize_tree_view). */
-QTreeView {
+/* === ДЕРЕВО МАТЕРИАЛОВ / НЕТТИНГ (QTreeWidget — наследник QTreeView) === */
+QTreeView, QTreeWidget {
     background-color: @MainBackground;
     alternate-background-color: @MainFrameDark;
     color: @TextPrimary;
     outline: 0;
 }
 
-QTreeView::item {
+QTreeView::item, QTreeWidget::item {
     padding: 4px;
 }
 
-QTreeView::item:hover {
+QTreeView::item:hover, QTreeWidget::item:hover {
     background-color: @MainFrameLight;
 }
 
-QTreeView::item:selected {
+QTreeView::item:selected, QTreeWidget::item:selected {
     background-color: @AccentColorBlue;
     color: white;
 }
@@ -185,21 +234,7 @@ QHeaderView::section {
     font-weight: bold;
 }
 
-/* === Typography classes (standardised sizes/colors) === */
-.PageTitle {
-    font-size: 18pt;
-    font-weight: bold;
-    color: @TextHeader;
-    background-color: transparent;
-}
-
-.CardTitle {
-    font-size: 14pt;
-    font-weight: bold;
-    color: @TextHeader;
-    background-color: transparent;
-}
-
+/* === TYPOGRAPHY === */
 .HintText {
     font-size: 8pt;
     font-style: italic;
@@ -230,11 +265,34 @@ QHeaderView::section {
     color: @TextSecondary;
 }
 
-/* === Overview cards & scenario rows === */
-#ProductCard {
+/* === OVERVIEW (временная страница: сводка маржи + строки планов) === */
+.SummaryCard {
     background-color: @WindowBackground;
     border: 1px solid @MainFrameLight;
     border-radius: 6px;
+}
+
+.SummaryLabel {
+    font-size: 10pt;
+    color: @TextSecondary;
+    background-color: transparent;
+}
+
+.SummaryValue {
+    font-size: 11pt;
+    font-weight: bold;
+    color: @TextHeader;
+    background-color: transparent;
+}
+
+.PosValue {
+    color: @AccentColorGreen;
+    font-weight: bold;
+}
+
+.NegValue {
+    color: @AccentColorRed;
+    font-weight: bold;
 }
 
 .ScenarioRow {
@@ -253,13 +311,13 @@ QHeaderView::section {
     color: @AccentColorBlue;
 }
 
-/* === Scroll areas (transparent over the page background) === */
+/* === SCROLL AREAS (прозрачные над фоном страницы) === */
 QScrollArea {
     background-color: transparent;
     border: none;
 }
 
-/* === Separator === */
+/* === SEPARATOR === */
 QFrame.Separator {
     color: @MainFrameLight;
 }

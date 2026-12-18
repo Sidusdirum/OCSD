@@ -3,15 +3,16 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QStyledItemDelegate, QStyleOptionViewItem
 from typing import List, Dict, Any, Optional
 
-from src.gui.theme import PALETTE
+from src.gui_flat.style.theme import PALETTE
 
 
 def _format_isd(value: Any) -> str:
-    """Форматирует цену для отображения: '1,234,567'. Пусто — для None/отсутствия."""
+    """Форматирует цену для отображения: '1,234,567.00' — полная цена до
+    сотых (даже если 00; запрос 18.12.2026). Пусто — для None/отсутствия."""
     if value is None:
         return ""
     try:
-        return f"{float(value):,.0f}"
+        return f"{float(value):,.2f}"
     except (TypeError, ValueError):
         return ""
 
@@ -64,19 +65,17 @@ class ProductionTreeModel(QAbstractItemModel):
         self._expanded_state[typeid] = is_expanded
 
     @staticmethod
-    def _bpc_summary(data: Dict[str, Any],
-                     expanded: bool = False) -> Optional[str]:
+    def _bpc_summary(data: Dict[str, Any]) -> Optional[str]:
         """
-        Сводка «как считается эта запись» для РАЗВЁРНУТОЙ ветки с
-        пользовательской записью:
+        Сводка «как считается эта запись» для узла с пользовательской
+        записью — НЕ зависит от раскрытия ветки (запрос 18.12.2026:
+        производимый компонент и в свёрнутом виде синий со сводкой):
         - компонент: раны (джобы × ранов за джоб), ME/TE копии, цена рана;
         - реакция: раны + цена рана (у реакций нет ME/TE).
 
-        Свёрнутая ветка показывает qty/цены как обычно — сводка только
-        для развёрнутого варианта. Возвращает текст или None — узел не
-        подходит (не развёрнут, нет записи).
+        Возвращает текст или None — узел не подходит (нет записи).
         """
-        if not expanded or not data.get("has_bpc_record"):
+        if not data.get("has_bpc_record"):
             return None
         run_price = data.get("run_price") or 0.0
         if data.get("activity") == "reaction":
@@ -98,9 +97,10 @@ class ProductionTreeModel(QAbstractItemModel):
 
     def set_live_expanded(self, typeid: int, expanded: bool) -> None:
         """
-        Живое состояние раскрытия узла (от него зависит вариант отображения:
-        сводка BPC vs qty/цены) + перерисовка строки. Вызывается из
-        обработчика toggling в редакторе.
+        Живое состояние раскрытия узла: нужно для высоты дерева (счёт
+        видимых строк в редакторе) + перерисовка строки. Сводка BPC от
+        раскрытия не зависит (18.12.2026). Вызывается из обработчика
+        toggling в редакторе.
         """
         self._expanded_state[typeid] = expanded
         node = self._find_live_node(typeid)
@@ -169,9 +169,10 @@ class ProductionTreeModel(QAbstractItemModel):
 
         node = self.node_from_index(index)
         col = index.column()
-        # Вариант отображения — по ЖИВОМУ состоянию ветки: развёрнута +
-        # есть запись BPC → сводка; иначе qty/цены как обычно.
-        summary = self._bpc_summary(node.data, expanded=node.is_expanded)
+        # Вариант отображения — по наличию записи BPC, НЕ зависит от
+        # раскрытия: производимый компонент синий со сводкой и в
+        # свёрнутом виде (запрос 18.12.2026).
+        summary = self._bpc_summary(node.data)
 
         if role == Qt.DisplayRole or role == Qt.UserRole:
             if col == 0:
@@ -185,14 +186,8 @@ class ProductionTreeModel(QAbstractItemModel):
             if col == 1:
                 return node.data.get("qty", 0)
             elif col == 2:
-                # Buy price: стоимость закупки количества (min_sell × qty)
+                # Buy price: стоимость закупки количества
                 return _format_isd(node.data.get("buy_price"))
-            elif col == 3:
-                # Sell price: выручка при продаже количества (max_buy × qty)
-                return _format_isd(node.data.get("sell_price"))
-            elif col == 4:
-                # Produce price: себестоимость производства количества сырьём
-                return _format_isd(node.data.get("produce_price"))
             return ""
 
         if role == Qt.ForegroundRole and col == 0 and summary:
@@ -209,6 +204,10 @@ class ProductionTreeModel(QAbstractItemModel):
             return summary if (col == 0 and summary) else None
 
         if role == Qt.TextAlignmentRole:
+            # ПРАВИЛО (18.12.2026, постепенно на весь интерфейс):
+            # колонки цен/количеств — ВСЕГДА вправо; текстовые (col 0) —
+            # влево. Заголовки числовых колонок выравниваются вправо
+            # вместе с данными (header.setDefaultAlignment в редакторе).
             if col > 0:
                 return Qt.AlignRight | Qt.AlignVCenter
             return Qt.AlignLeft | Qt.AlignVCenter
